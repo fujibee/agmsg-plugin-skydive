@@ -70,10 +70,12 @@ Setup is `check app`, `check accessibility`, `save`, and one real, harmless
 
 ## What we measured
 
-On one Mac, on 2026-12-30, with agmsg 1.10.0, the agent sending from Claude Code
-in Terminal, and Skydive in the background in the ChatGPT desktop app. Four tasks
-in a demo expense app (fix one amount, save, check the total), two in Japanese
-and two in English, each in an app screen of the same language:
+On one Mac, on 2026-12-30, with agmsg 1.10.0 and Skydive in the background in
+the ChatGPT desktop app.
+
+On rehearsal builds of this plugin, sending from Claude Code in Terminal: four
+tasks in a demo expense app (fix one amount, save, check the total), two in
+Japanese and two in English, each in an app screen of the same language.
 
 - All four were answered correctly, 37 s to 49 s from the request to the reply.
   The text arrived intact in both languages.
@@ -81,6 +83,9 @@ and two in English, each in an app screen of the same language:
   Skydive's state could not be read once. The same task went through two
   minutes later. Since then the plugin reads the state again for up to 5 s
   before refusing.
+
+On the published commit, sending from Claude Code: one browser task (pressing
+one button on a signed-in web page), answered correctly in 40 s.
 
 Not shown yet: other macOS or Skydive versions, and whether Skydive asks before
 it saves a change. The unit tests run against a fake `osascript` that writes the
