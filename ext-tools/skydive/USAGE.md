@@ -47,7 +47,7 @@ Skydive's own prompts.
 | Reply starts with | Meaning |
 |---|---|
 | `skydive result (SDnnnnnn):` and the answer | The model's own words, from the answer file Skydive wrote. Check important results at the source. |
-| `skydive: failed (ID)` | Skydive reported the task failed. |
+| `skydive: failed (ID)` | Skydive reported the task failed. Part of it may already be done: read the reason, check how far it got, and when you ask again (after the person says yes), ask only for the rest. |
 | `skydive: no answer yet. Ticket ID` | No answer file inside the adapter's wait limit. Send the body `result ID` later to fetch it. If Skydive asks something, the person answers it on the Mac. |
 | `skydive: Skydive began an answer but has not finished it` | The `.part` file is there, not yet renamed. Send `result ID` later. |
 | `skydive: not known whether it reached Skydive` | The UI step did not answer cleanly and no answer has come back. Never sent again; a late answer is still picked up with `result ID`. |
