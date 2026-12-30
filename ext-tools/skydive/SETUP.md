@@ -66,8 +66,9 @@ There is nothing to install.
    else." through the same path real messages use and shows the answer. Show
    the person both sentences when asking.
 5. **Read how it is asked, every session.** Before your first send to this
-   member in a session, run `bash <skill-root>/scripts/ext-tool.sh usage skydive`
-   and follow it: ask the person before each task, show the exact text, and send
+   member in every session, including later ones, run
+   `bash <skill-root>/scripts/ext-tool.sh usage skydive` and follow it (the
+   `next` line of `save` says the same): ask the person before each task, show the exact text, and send
    only after a clear yes. Show the person the same text now.
 
 ## Common failures, and what actually fixes them

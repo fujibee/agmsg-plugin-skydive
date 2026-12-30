@@ -13,7 +13,7 @@ when more than one is signed in.
 
 ## What it needs
 
-- agmsg 1.10.2 or newer, `git`, `jq`.
+- agmsg 1.10.0 or newer, `git`, `jq`.
 - macOS 26 or newer with Skydive installed in the ChatGPT desktop app, signed in.
 - `/usr/bin/osascript` (ships with macOS). Nothing
   else is installed: no helper program, no compiled code.
