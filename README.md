@@ -76,12 +76,22 @@ Setup is `check app`, `check accessibility`, `save`, and one real, harmless
 
 ## What we measured
 
-Nothing yet on a real machine. The unit tests below run against a fake
-`osascript` that writes the answer file; they do not show that Skydive takes the
-text or writes the file as asked.
+On one Mac, on 2026-12-30, with agmsg 1.10.0, the agent sending from Claude Code
+in Terminal, and Skydive in the background in the ChatGPT desktop app:
 
-<!-- Results of the real runs (dates, macOS and Skydive versions, successes and
-failures) go here before this is made public. -->
+- The setup test task ("Answer with exactly the word ready"): answered.
+- Two tasks in a demo expense app, each one line in Japanese, with the app's own
+  screen in Japanese: fix one amount, save, and check the total. Both were
+  answered correctly, in 38 s and 37 s from the request to the reply. The text
+  arrived intact, and the steps inside the app took about 3 s.
+- One refusal before anything was typed: Skydive's state could not be read once,
+  with another app in front on two screens. The same task went through two
+  minutes later. Since then the adapter reads the state again for up to 5 s
+  before refusing.
+
+Not shown yet: other macOS or Skydive versions, an English task in an English
+app through Claude Code, and whether Skydive asks before it saves a change.
+The unit tests run against a fake `osascript` that writes the answer file.
 
 ## Tests
 

@@ -220,6 +220,16 @@ kill_hanging() {
   [ "$(submits)" -eq 7 ]
 }
 
+@test "skydive handle: a state that stays unknown after the re-reads says which reading was missing, nothing typed" {
+  printf 'refused' > "$D/submit_mode"
+  printf 'state_unknown' > "$D/refuse_reason"
+  printf 'cannot tell whether Skydive is idle after 5 s of re-reading (no Stop Skydive item in the Session menu)' > "$D/refuse_detail"
+  ask alice "task" m-unk
+  has "skydive: not submitted."
+  has "nothing was typed"
+  has "no Stop Skydive item in the Session menu"
+}
+
 @test "skydive handle: a refusal after the text may be in the box says so" {
   printf 'refused' > "$D/submit_mode"
   printf 'value_mismatch' > "$D/refuse_reason"

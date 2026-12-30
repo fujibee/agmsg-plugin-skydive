@@ -156,11 +156,32 @@ function findComposer(proc) {
 }
 
 // 'working' | 'active' | 'idle' | 'unknown'
+// Which reading was missing when the state could not be told (names only, never contents).
+var lastMissing = null;
 function sessionState(proc) {
   if (hasWorking(proc)) return 'working';
-  var stop = findItem(sessionItems(proc), 'Stop Skydive');
-  if (!stop || typeof stop.enabled !== 'boolean') return 'unknown';
+  var items = sessionItems(proc);
+  if (!items.length) { lastMissing = 'no Session menu items could be read'; return 'unknown'; }
+  var stop = findItem(items, 'Stop Skydive');
+  if (!stop) { lastMissing = 'no Stop Skydive item in the Session menu'; return 'unknown'; }
+  if (typeof stop.enabled !== 'boolean') { lastMissing = 'the Stop Skydive item has no readable enabled state'; return 'unknown'; }
+  lastMissing = null;
   return stop.enabled ? 'active' : 'idle';
+}
+
+// Before anything is typed: a state that cannot be told is read again, every UNKNOWN_STEP_S
+// up to UNKNOWN_WAIT_S, because a menu can be unreadable for a moment. 'working' or 'active'
+// ends the wait at once (the caller refuses as before); still unknown at the end refuses.
+var UNKNOWN_WAIT_S = 5;
+var UNKNOWN_STEP_S = 0.5;
+function stateBeforeTyping(proc) {
+  var st = sessionState(proc);
+  var reads = Math.round(UNKNOWN_WAIT_S / UNKNOWN_STEP_S);
+  for (var i = 0; st === 'unknown' && i < reads; i++) {
+    delay(UNKNOWN_STEP_S);
+    st = sessionState(proc);
+  }
+  return st;
 }
 
 // What the input box holds, from three separate readings that must agree: the value
@@ -399,9 +420,9 @@ function prepare(wantEmpty) {
   if (procs.length > 1) return { refusal: refuse('twice', 'Skydive is running more than once') };
   var proc = procs[0];
   var pid = safe(function () { return proc.unixId(); }, null);
-  var st = sessionState(proc);
+  var st = stateBeforeTyping(proc);
   if (st === 'working' || st === 'active') return { refusal: refuse('busy', 'Skydive is working') };
-  if (st !== 'idle') return { refusal: refuse('state_unknown', 'cannot tell whether Skydive is idle') };
+  if (st !== 'idle') return { refusal: refuse('state_unknown', 'cannot tell whether Skydive is idle after ' + UNKNOWN_WAIT_S + ' s of re-reading (' + (lastMissing || 'no reading') + ')') };
   var composer = findComposer(proc);
   var triedShow = false;
   for (var attempt = 0; !composer && attempt < 20; attempt++) {

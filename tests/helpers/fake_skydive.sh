@@ -32,7 +32,7 @@ case "${script##*/}" in
         printf '%s\n' "$request" > "$D/last_request"
         case "$(rd submit_mode submitted)" in
           submitted) write_answer "$request"; echo '{"ok":true,"state":"submitted"}' ;;
-          refused) printf '{"ok":false,"reason":"%s","detail":"d","text_left":%s}\n' "$(rd refuse_reason busy)" "$(rd text_left false)" ;;
+          refused) printf '{"ok":false,"reason":"%s","detail":"%s","text_left":%s}\n' "$(rd refuse_reason busy)" "$(rd refuse_detail d)" "$(rd text_left false)" ;;
           crash_after_record) write_answer "$request"; hang ;;
           crash_before_record) hang ;;
           uncertain) write_answer "$request"; echo '{"ok":null,"state":"uncertain","detail":"x"}' ;;
