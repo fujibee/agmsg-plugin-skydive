@@ -1,0 +1,640 @@
+// submit.js -- the one UI step of the skydive ext-tool, run as
+//   osascript -l JavaScript submit.js probe
+//   osascript -l JavaScript submit.js list
+//   osascript -l JavaScript submit.js submit              (request text on stdin)
+//   osascript -l JavaScript submit.js type-test [--newline|--shift-return]   (text on stdin)
+//   osascript -l JavaScript submit.js value-set | value-clear
+//
+// It talks to the Skydive app (bundle com.openai.sky.dive) through System
+// Events (Accessibility) and posts key events to Skydive's own process with
+// CGEventPostToPid, so Skydive stays in the background and focus is not
+// stolen. Nothing is compiled or installed. It prints exactly one JSON line.
+//
+// probe       reads only: process count and pid, whether UI queries work (and
+//             the error if not), the Session menu items with their enabled
+//             flags, whether a "Working" element exists, the composer (role,
+//             description, empty or not, focused), timings.
+// list        reads only: the elements of Skydive's windows (role, subrole,
+//             description, title only for buttons, enabled, focused, action
+//             names, and for text areas only empty-or-not, the length and
+//             whether AXValue is settable). It never prints text content.
+// submit      the full check chain, then: remember the frontmost app; set
+//             AXFocused on the composer and wait up to 0.5 s until it reads
+//             true (else refuse); type the request as Unicode key events (16
+//             UTF-16 units per event, 25 ms apart) to Skydive's pid, checking
+//             before each chunk that the front app and the composer focus are
+//             unchanged; read the box back and compare exactly; wait until
+//             Skydive reads idle twice in a row (0.5 s apart, up to 10 s; else
+//             refuse, naming the last state) and read the box back again;
+//             re-check front and focus; post Return once; claim "submitted"
+//             only after Return is seen to take.
+// type-test   types text (from stdin) the same way, NO Return, reads it back
+//             (only lengths and the line-break count are printed) and leaves
+//             it in the box. --newline: a newline inside the Unicode string.
+//             --shift-return: the text is split at its first newline and
+//             Shift+Return is posted between the parts.
+// clear-exact clears the box (Delete, no modifier, once per character) only
+//             if it holds exactly the text given on stdin.
+// value-set / value-clear   set AXValue to a fixed harmless word while the
+//             composer has focus (and read it back), and set it back to empty.
+//             For a person to look at the screen in between.
+//
+// Phases: before anything is typed a refusal means nothing was typed; once
+// typing has begun and before Return a refusal means the text may be left in
+// the box (text_left true); once Return has started nothing is ever reported
+// as a refusal: an error then is {ok: null, state: "uncertain"}, which the
+// adapter treats as "may have been submitted".
+//
+// Refusal codes: closed, twice, accessibility_denied, automation_denied,
+// ui_error, busy, state_unknown, draft, no_composer, no_request,
+// multiline, box_unclear, focus_not_taken, front_changed, focus_lost, value_mismatch, became_busy,
+// return_not_taken. Other result: uncertain.
+//
+// The 16-units-per-event chunking and the 25 ms pause follow the approach of
+// the MIT-licensed project Wangnov/skydive-cli (skydive.swift), whose notice:
+//   MIT License. Copyright (c) Wangnov. Permission is hereby granted, free of
+//   charge, to any person obtaining a copy of this software and associated
+//   documentation files, to deal in the Software without restriction,
+//   including without limitation the rights to use, copy, modify, merge,
+//   publish, distribute, sublicense, and/or sell copies of the Software,
+//   subject to the above copyright notice and this permission notice being
+//   included in all copies or substantial portions of the Software. THE
+//   SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+// (Only the chunk size and pause are taken over; the code is our own.)
+
+ObjC.import('Foundation');
+ObjC.import('CoreGraphics');
+
+var BUNDLE = 'com.openai.sky.dive';
+
+function emit(obj) { return JSON.stringify(obj); }
+
+function readStdin() {
+  var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  var s = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  return s.isNil() ? '' : ObjC.unwrap(s);
+}
+
+function attr(el, name) {
+  try { return el.attributes.byName(name).value(); } catch (e) { return null; }
+}
+
+function safe(fn, dflt) {
+  try { var v = fn(); return v === undefined ? dflt : v; } catch (e) { return dflt; }
+}
+
+var walked = 0;   // elements visited, for the probe's timings
+
+// Walk the accessibility tree below `el`, depth-limited.
+function walk(el, depth, visit) {
+  walked++;
+  visit(el);
+  if (depth >= 9) return;
+  var kids = safe(function () { return el.uiElements(); }, []);
+  for (var i = 0; i < kids.length; i++) walk(kids[i], depth + 1, visit);
+}
+
+function classifyError(e) {
+  var m = String(e && e.message ? e.message : e);
+  if (m.indexOf('-1743') >= 0) return { reason: 'automation_denied', detail: m };
+  if (m.indexOf('-25211') >= 0 || m.indexOf('-1719') >= 0 || m.toLowerCase().indexOf('assistive') >= 0)
+    return { reason: 'accessibility_denied', detail: m };
+  return { reason: 'ui_error', detail: m };
+}
+
+function sessionItems(proc) {
+  var out = [];
+  var bars = proc.menuBars();
+  if (!bars.length) return out;
+  var items = bars[0].menuBarItems();
+  for (var i = 0; i < items.length; i++) {
+    if (safe(function () { return items[i].name(); }, '') !== 'Session') continue;
+    var menus = items[i].menus();
+    for (var j = 0; j < menus.length; j++) {
+      var mi = menus[j].menuItems();
+      for (var k = 0; k < mi.length; k++) {
+        out.push({ ref: mi[k], name: safe(function () { return mi[k].name(); }, null),
+                   enabled: safe(function () { return mi[k].enabled(); }, null) });
+      }
+    }
+  }
+  return out;
+}
+
+function findItem(items, name) {
+  for (var i = 0; i < items.length; i++) if (items[i].name === name) return items[i];
+  return null;
+}
+
+function hasWorking(proc) {
+  var found = false;
+  var wins = proc.windows();
+  for (var i = 0; i < wins.length && !found; i++) {
+    walk(wins[i], 0, function (el) {
+      if (found) return;
+      if (safe(function () { return el.role(); }, '') !== 'AXUnknown') return;
+      var labels = [safe(function () { return el.title(); }, ''), safe(function () { return el.name(); }, ''),
+                    safe(function () { return el.description(); }, ''), safe(function () { return el.help(); }, ''),
+                    safe(function () { return String(el.value()); }, '')];
+      if (labels.indexOf('Working') >= 0) found = true;
+    });
+  }
+  return found;
+}
+
+function findComposer(proc) {
+  var hit = null;
+  var wins = proc.windows();
+  for (var i = 0; i < wins.length && !hit; i++) {
+    walk(wins[i], 0, function (el) {
+      if (hit) return;
+      if (safe(function () { return el.role(); }, '') === 'AXTextArea' &&
+          safe(function () { return el.description(); }, '') === 'Instructions') hit = el;
+    });
+  }
+  return hit;
+}
+
+// 'working' | 'active' | 'idle' | 'unknown'
+function sessionState(proc) {
+  if (hasWorking(proc)) return 'working';
+  var stop = findItem(sessionItems(proc), 'Stop Skydive');
+  if (!stop || typeof stop.enabled !== 'boolean') return 'unknown';
+  return stop.enabled ? 'active' : 'idle';
+}
+
+// What the input box holds, from three separate readings that must agree: the value
+// attribute, the character count attribute, and the placeholder. Never the text itself.
+// An empty box may report the placeholder as its value; it is told from real text by the
+// character count, never by fixed words. When the sources disagree the answer is
+// 'unclear', and the caller refuses.
+function boxState(el) {
+  var v = attr(el, 'AXValue');
+  var n = attr(el, 'AXNumberOfCharacters');
+  var ph = attr(el, 'AXPlaceholderValue');
+  var s = (v === null || v === undefined) ? null : String(v);
+  var out = { value_length: s === null ? null : s.length,
+              number_of_characters: (typeof n === 'number') ? n : null,
+              placeholder_length: (ph === null || ph === undefined) ? null : String(ph).length,
+              equals_placeholder: s !== null && ph !== null && ph !== undefined && s === String(ph) };
+  var nchars = out.number_of_characters;
+  if (s === null) out.state = 'unclear';
+  else if (s.length === 0) out.state = (nchars === null || nchars === 0) ? 'empty' : 'unclear';
+  else if (out.equals_placeholder) out.state = nchars === 0 ? 'empty' : 'unclear';
+  else if (nchars === 0) out.state = 'unclear';
+  else out.state = /^[\s\u00A0\u200B-\u200F\u2028-\u202F\u2060\uFEFF\u3000]*$/.test(s) ? 'blank' : 'text';
+  return out;
+}
+
+function describeComposer(el) {
+  if (!el) return null;
+  var b = boxState(el);
+  return { role: safe(function () { return el.role(); }, null),
+           description: safe(function () { return el.description(); }, null),
+           empty: b.state === 'empty' ? true : ((b.state === 'text' || b.state === 'blank') ? false : null),
+           box: b,
+           focused: attr(el, 'AXFocused') };
+}
+
+function skydiveProcesses(se) {
+  return se.processes.whose({ bundleIdentifier: BUNDLE })();
+}
+
+function probe() {
+  var se = Application('System Events');
+  var out = { mode: 'probe' };
+  var procs;
+  try { procs = skydiveProcesses(se); } catch (e) { out.ui = classifyError(e); return emit(out); }
+  out.processes = procs.length;
+  if (procs.length !== 1) return emit(out);
+  var proc = procs[0];
+  out.pid = safe(function () { return proc.unixId(); }, null);
+  try {
+    var wins = proc.windows();
+    out.windows = wins.map(function (w) { return safe(function () { return w.name(); }, null); });
+    out.ui = { ok: true };
+    var t0 = Date.now();
+    out.session_menu = sessionItems(proc).map(function (i) { return { name: i.name, enabled: i.enabled }; });
+    var t1 = Date.now();
+    walked = 0;
+    out.working_element = hasWorking(proc);
+    var w1 = walked, t2 = Date.now();
+    walked = 0;
+    out.composer = describeComposer(findComposer(proc));
+    var w2 = walked, t3 = Date.now();
+    out.timings = { session_items_ms: t1 - t0, has_working_ms: t2 - t1, find_composer_ms: t3 - t2,
+                    elements_walked_has_working: w1, elements_walked_find_composer: w2 };
+  } catch (e) {
+    out.ui = classifyError(e);
+  }
+  return emit(out);
+}
+
+function refuse(reason, detail, textLeft, extra) {
+  var o = { ok: false, reason: reason, detail: detail || '', text_left: !!textLeft };
+  if (extra) for (var k in extra) o[k] = extra[k];
+  return emit(o);
+}
+
+// ---- key events to Skydive's own process (it stays in the background) ------
+// CGEventKeyboardSetUnicodeString takes a UniChar buffer, which JXA cannot
+// build as a typed array; the C function is re-declared with plain pointers and
+// handed the bytes of an NSData holding the text as UTF-16LE.
+ObjC.bindFunction('CGEventKeyboardSetUnicodeString', ['void', ['void *', 'unsigned long', 'void *']]);
+
+var CHUNK_UNITS = 16;      // UTF-16 units per key event
+var CHUNK_PAUSE = 0.025;   // seconds between events
+var FLAG_SHIFT = 0x20000;
+
+// Split into pieces of at most CHUNK_UNITS UTF-16 units, never inside a
+// surrogate pair.
+function chunks(text) {
+  var out = [], i = 0;
+  while (i < text.length) {
+    var end = Math.min(i + CHUNK_UNITS, text.length);
+    var last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xD800 && last <= 0xDBFF) end--;
+    out.push(text.substring(i, end));
+    i = end;
+  }
+  return out;
+}
+
+function postUnicode(pid, piece) {
+  var ns = $(piece);
+  var data = ns.dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
+  var downUp = [true, false];
+  for (var i = 0; i < downUp.length; i++) {
+    var ev = $.CGEventCreateKeyboardEvent(null, 0, downUp[i]);
+    if (downUp[i]) $.CGEventKeyboardSetUnicodeString(ev, Number(ns.length), data.bytes);
+    $.CGEventSetFlags(ev, 0);
+    $.CGEventPostToPid(pid, ev);
+  }
+}
+
+function postKey(pid, virtualKey, flags) {
+  var downUp = [true, false];
+  for (var i = 0; i < downUp.length; i++) {
+    var ev = $.CGEventCreateKeyboardEvent(null, virtualKey, downUp[i]);
+    $.CGEventSetFlags(ev, flags || 0);
+    $.CGEventPostToPid(pid, ev);
+  }
+}
+
+// Read AXNumberOfCharacters, retrying for up to about 0.3 s if it has not
+// yet dropped below `prev` -- a count can lag the key event, and treating a
+// lagging read as stuck would make a working Delete look broken.
+function settledCount(composer, prev) {
+  var val = attr(composer, 'AXNumberOfCharacters');
+  for (var i = 0; (typeof val !== 'number' || val >= prev) && i < 5; i++) {
+    delay(0.06);
+    val = attr(composer, 'AXNumberOfCharacters');
+  }
+  return val;
+}
+
+// Clear the box without any modifier key (Command-A+Delete does not work on
+// this Skydive build, measured on a real machine: clear-exact returned cleared:false
+// right after an exact type-test readback). Posts Delete (vk 51, no
+// modifier) once per character, re-reading AXNumberOfCharacters after each
+// key and stopping the moment the count does not go down. Bounded so a box
+// that never reaches 0 cannot spin forever.
+//
+// `mode` says what must still be true after each key, since the box is not
+// only ours: someone could type into it while we delete (the floating panel
+// can hold the keyboard). 'exact': the remaining value must equal
+// `expected` cut down to the new length -- our own typed text, shortened by
+// one character, never anyone else's. 'blank' (clearing blank-only content
+// in prepare()): the box must still read as blank or empty. Either way,
+// `stillSafe` (front app unchanged, focus kept) is checked before every key,
+// the same as the typing loop. Any stop reports lengths only, never text.
+function deleteWithoutModifier(se, pid, composer, frontBefore, seen, mode, expected) {
+  var n = attr(composer, 'AXNumberOfCharacters');
+  if (typeof n !== 'number') return { ok: false, reason: 'box_unclear', remaining: null, iterations: 0 };
+  var iterations = 0, maxIterations = n + 10;
+  while (n > 0 && iterations < maxIterations) {
+    var bad = stillSafe(se, composer, frontBefore, seen);
+    if (bad) return { ok: false, reason: bad, remaining: n, iterations: iterations };
+    postKey(pid, 51, 0);   // Delete, no modifier
+    delay(0.03);
+    var next = settledCount(composer, n);
+    iterations++;
+    // Delete removes the character before the caret, so a box whose caret is
+    // not at the end (never true right after our own typing; possible for a
+    // blank box left by someone else) deletes nothing here. Safe, reported
+    // as 'no_change' rather than guessed at as a particular cause.
+    if (typeof next !== 'number' || next >= n) return { ok: false, reason: 'no_change', remaining: n, iterations: iterations };
+    if (mode === 'exact') {
+      var want = expected.length >= next ? expected.substring(0, next) : null;
+      var cur = valueOf(composer);
+      if (want === null || cur !== want) return { ok: false, reason: 'changed', remaining: next, iterations: iterations };
+    } else if (mode === 'blank') {
+      var bs = boxState(composer);
+      if (bs.state !== 'blank' && bs.state !== 'empty') return { ok: false, reason: 'changed', remaining: next, iterations: iterations };
+    }
+    n = next;
+  }
+  return { ok: n === 0, reason: n === 0 ? null : 'bound_reached', remaining: n, iterations: iterations };
+}
+
+function frontApp(se) {
+  return safe(function () {
+    var p = se.processes.whose({ frontmost: true })();
+    return p.length ? p[0].bundleIdentifier() : null;
+  }, null);
+}
+
+// Set AXFocused on the composer and wait up to 0.5 s until it reads true.
+// The error of a failed set is kept, not swallowed.
+function takeFocus(composer) {
+  var err = null;
+  try { composer.focused = true; } catch (e) { err = String(e && e.message ? e.message : e); }
+  for (var i = 0; i < 5; i++) {
+    if (attr(composer, 'AXFocused') === true) return { ok: true };
+    delay(0.1);
+  }
+  return { ok: attr(composer, 'AXFocused') === true, error: err };
+}
+
+// Is it still safe to send a key? Front app unchanged and the composer focused.
+function stillSafe(se, composer, frontBefore, seen) {
+  var f = frontApp(se);
+  if (seen.indexOf(f) < 0) seen.push(f);
+  if (f !== frontBefore) return 'front_changed';
+  if (attr(composer, 'AXFocused') !== true) return 'focus_lost';
+  return null;
+}
+
+function valueOf(composer) {
+  var v = attr(composer, 'AXValue');
+  return (v === null || v === undefined) ? null : String(v);
+}
+
+// Has Return taken? Looked for up to about 3 s, cheap reads first: the composer
+// reference found earlier, and only then the session state.
+function returnTaken(proc, composer) {
+  for (var i = 0; i < 12; i++) {
+    delay(0.25);
+    var bs = boxState(composer);
+    if (bs.state === 'empty') return true;
+    if (bs.value_length === null) {
+      var c = findComposer(proc);
+      if (!c) return true;
+    }
+    if (i % 4 === 3) {
+      var st = sessionState(proc);
+      if (st === 'working' || st === 'active') return true;
+    }
+  }
+  return false;
+}
+
+// Find Skydive, check it is ready for typing (idle, composer found, box empty).
+// Returns { se, proc, pid, composer } or { refusal: <json string> }.
+function prepare(wantEmpty) {
+  var se = Application('System Events');
+  var procs;
+  try { procs = skydiveProcesses(se); } catch (e) { var c = classifyError(e); return { refusal: refuse(c.reason, c.detail) }; }
+  if (procs.length === 0) return { refusal: refuse('closed', 'Skydive is not running') };
+  if (procs.length > 1) return { refusal: refuse('twice', 'Skydive is running more than once') };
+  var proc = procs[0];
+  var pid = safe(function () { return proc.unixId(); }, null);
+  var st = sessionState(proc);
+  if (st === 'working' || st === 'active') return { refusal: refuse('busy', 'Skydive is working') };
+  if (st !== 'idle') return { refusal: refuse('state_unknown', 'cannot tell whether Skydive is idle') };
+  var composer = findComposer(proc);
+  var triedShow = false;
+  for (var attempt = 0; !composer && attempt < 20; attempt++) {
+    if (!triedShow) {
+      var show = findItem(sessionItems(proc), 'Show Composer');
+      if (show && show.enabled === true) { triedShow = true; show.ref.click(); }
+    }
+    delay(0.2);
+    composer = findComposer(proc);
+  }
+  if (!composer) return { refusal: refuse('no_composer', 'the Instructions input was not found') };
+  // Not empty: read again a few times over about a second before deciding (a value can lag a
+  // redraw). Only the counts are kept, never the text.
+  var box = boxState(composer), reads = 1;
+  while (box.state !== 'empty' && reads < 6) { delay(0.2); box = boxState(composer); reads++; }
+  var focusBefore = attr(composer, 'AXFocused');
+  if (box.state === 'unclear')
+    return { refusal: refuse('box_unclear', 'the input box readings disagree (value length ' + box.value_length + ', character count ' + box.number_of_characters + ', placeholder length ' + box.placeholder_length + ', value is the placeholder: ' + box.equals_placeholder + '); nothing was typed', false, { box: box }) };
+  if (wantEmpty && box.state === 'text') return { refusal: refuse('draft', 'the input box already holds text; left alone', false, { box: box }) };
+  var cleared = false;
+  if (wantEmpty && box.state === 'blank') {
+    // Only spaces, line breaks or invisible characters: nothing visible is lost by clearing it,
+    // and the exact read-back after typing then holds.
+    var fz = takeFocus(composer);
+    if (!fz.ok) return { refusal: refuse('focus_not_taken', 'AXFocused did not read true within 0.5 s' + (fz.error ? ' (' + fz.error + ')' : ''), false, { box: box }) };
+    var f0 = frontApp(se), seen0 = [f0];
+    var bad0 = stillSafe(se, composer, f0, seen0);
+    if (bad0) return { refusal: refuse(bad0, 'no key sent', false, { box: box }) };
+    var del0 = deleteWithoutModifier(se, pid, composer, f0, seen0, 'blank', null);
+    box = boxState(composer);
+    if (!del0.ok || box.state !== 'empty')
+      return { refusal: refuse('box_unclear', 'the input box did not read as empty after clearing blank content (delete: ' + JSON.stringify(del0) + ')', true, { box: box }) };
+    cleared = true;
+  }
+  return { se: se, proc: proc, pid: pid, composer: composer, box: box, focus_before: focusBefore, cleared_blank: cleared };
+}
+
+// Type `text` as Unicode key events. Returns null when done, or a refusal
+// reason ('front_changed' / 'focus_lost') when it stopped before a chunk.
+function typeText(se, pid, composer, text, frontBefore, seen) {
+  var parts = chunks(text);
+  for (var i = 0; i < parts.length; i++) {
+    var bad = stillSafe(se, composer, frontBefore, seen);
+    if (bad) return bad;
+    postUnicode(pid, parts[i]);
+    delay(CHUNK_PAUSE);
+  }
+  return null;
+}
+
+// Before Return: one 'idle' reading right after typing was measured to fail once
+// on a real machine, without saying which reading it was. Skydive must read idle
+// on TWO reads in a row, 0.5 s apart, within IDLE_WAIT_S; otherwise the caller
+// refuses as before and posts no Return. The last state read is returned so a
+// refusal names it ('working', 'active' or 'unknown').
+var IDLE_WAIT_S = 10;
+var IDLE_STEP_S = 0.5;
+function waitIdleTwice(proc) {
+  var inRow = 0, last = 'unread';
+  var reads = Math.round(IDLE_WAIT_S / IDLE_STEP_S);
+  for (var i = 0; i < reads; i++) {
+    last = sessionState(proc);
+    inRow = last === 'idle' ? inRow + 1 : 0;
+    if (inRow >= 2) return { ok: true, last: last };
+    delay(IDLE_STEP_S);
+  }
+  return { ok: false, last: last };
+}
+
+function submit() {
+  var request = readStdin();
+  if (!request) return refuse('no_request', 'no request text on stdin');
+  if (/[\r\n]/.test(request)) return refuse('multiline', 'a line break in the request would be typed as Return; nothing was typed');
+  var phase = 'pre';   // pre -> typing -> return
+  var p;
+  try {
+    p = prepare(true);
+    if (p.refusal) return p.refusal;
+    var se = p.se, proc = p.proc, pid = p.pid, composer = p.composer;
+    var frontBefore = frontApp(se);
+    var seen = [frontBefore];
+    var t0 = Date.now();
+    var focus = takeFocus(composer);
+    if (!focus.ok) return refuse('focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), false, { front_before: frontBefore });
+    phase = 'typing';
+    var bad = typeText(se, pid, composer, request, frontBefore, seen);
+    if (bad) return refuse(bad, 'stopped before sending the next key; no further key was sent', true, { front_before: frontBefore, front_seen: seen });
+    delay(0.2);
+    var back = valueOf(composer);
+    if (back === null || back !== request)
+      return refuse('value_mismatch', 'the input box does not hold exactly the request; Return not pressed', true, { front_before: frontBefore, front_seen: seen });
+    var idle = waitIdleTwice(proc);
+    if (!idle.ok)
+      return refuse('became_busy', 'Skydive did not read idle twice in a row within ' + IDLE_WAIT_S + ' s before Return (last state: ' + idle.last + '); Return not pressed', true, { front_before: frontBefore, front_seen: seen, last_state: idle.last });
+    // The wait may have taken seconds: the box is read again, and must still be exactly the request.
+    var back2 = valueOf(composer);
+    if (back2 === null || back2 !== request)
+      return refuse('value_mismatch', 'the input box no longer holds exactly the request after the idle wait; Return not pressed', true, { front_before: frontBefore, front_seen: seen });
+    var last = stillSafe(se, composer, frontBefore, seen);
+    if (last) return refuse(last, 'Return not pressed', true, { front_before: frontBefore, front_seen: seen });
+    phase = 'return';
+    postKey(pid, 36, 0);
+    if (!returnTaken(proc, composer))
+      return refuse('return_not_taken', 'Return was posted but the input box still holds the text', true, { front_before: frontBefore, front_seen: seen });
+    return emit({ ok: true, state: 'submitted', focus_before: p.focus_before, cleared_blank: p.cleared_blank, front_before: frontBefore, front_after: frontApp(se), front_seen: seen, ms: Date.now() - t0 });
+  } catch (e) {
+    var k = classifyError(e);
+    if (phase === 'return') return emit({ ok: null, state: 'uncertain', detail: k.reason + ': ' + k.detail });
+    return refuse(k.reason, k.detail, phase === 'typing');
+  }
+}
+
+// ---- type-test and value tests (probe helpers) -----------------------------
+// type-test: type text with no Return, read back only lengths and the
+// line-break count, and leave it in the box for a person to look at.
+function typeTest(mode) {
+  var text = readStdin();
+  if (!text) return refuse('no_request', 'no text on stdin');
+  var p = prepare(true);
+  if (p.refusal) return p.refusal;
+  var se = p.se, pid = p.pid, composer = p.composer;
+  var frontBefore = frontApp(se), seen = [frontBefore];
+  var focus = takeFocus(composer);
+  if (!focus.ok) return refuse('focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), false, { front_before: frontBefore });
+  var bad;
+  if (mode === '--shift-return') {
+    var cut = text.indexOf('\n');
+    var first = cut < 0 ? text : text.substring(0, cut);
+    var second = cut < 0 ? '' : text.substring(cut + 1);
+    bad = typeText(se, pid, composer, first, frontBefore, seen);
+    if (!bad) {
+      bad = stillSafe(se, composer, frontBefore, seen);
+      if (!bad) postKey(pid, 36, FLAG_SHIFT);
+      delay(0.1);
+    }
+    if (!bad && second) bad = typeText(se, pid, composer, second, frontBefore, seen);
+  } else {
+    bad = typeText(se, pid, composer, text, frontBefore, seen);
+  }
+  delay(0.3);
+  var back = valueOf(composer);
+  var out = { ok: !bad, focus_before: p.focus_before, cleared_blank: p.cleared_blank, mode: mode || '--newline', stopped: bad || null, typed_units: text.length,
+              readback_units: back === null ? null : back.length,
+              readback_newlines: back === null ? null : back.split('\n').length - 1,
+              exact: back === text, front_before: frontBefore, front_seen: seen,
+              front_after: frontApp(se) };
+  return emit(out);
+}
+
+// clear-exact: expected text on stdin. Clears the box (Delete, no modifier,
+// once per character) only when it holds exactly that text, Skydive is idle
+// and the composer has focus. Command-A+Delete is not used: measured on a
+// real machine as not working on this Skydive build.
+function clearExact() {
+  var expected = readStdin();
+  var p = prepare(false);
+  if (p.refusal) return p.refusal;
+  var cur = valueOf(p.composer);
+  if (cur !== expected) return refuse('draft', 'the box does not hold exactly the text we typed; left alone');
+  var focus = takeFocus(p.composer);
+  if (!focus.ok) return refuse('focus_not_taken', 'AXFocused did not read true within 0.5 s', true);
+  var frontBefore = frontApp(p.se), seen = [frontBefore];
+  var bad = stillSafe(p.se, p.composer, frontBefore, seen);
+  if (bad) return refuse(bad, 'no key sent', true, { front_seen: seen });
+  var del = deleteWithoutModifier(p.se, p.pid, p.composer, frontBefore, seen, 'exact', expected);
+  return emit({ ok: true, cleared: boxState(p.composer).state === 'empty', delete: del, front_seen: seen });
+}
+
+function valueSet() {
+  var p = prepare(true);
+  if (p.refusal) return p.refusal;
+  var focus = takeFocus(p.composer);
+  var before = attr(p.composer, 'AXFocused');
+  var err = null;
+  try { p.composer.value = 'agmsg'; } catch (e) { err = String(e && e.message ? e.message : e); }
+  delay(0.2);
+  var back = valueOf(p.composer);
+  return emit({ ok: err === null, focused_when_set: before, focus_taken: focus.ok, set_error: err, readback_units: back === null ? null : back.length, readback_is_word: back === 'agmsg' });
+}
+
+function valueClear() {
+  var p = prepare(false);
+  if (p.refusal) return p.refusal;
+  var cur = valueOf(p.composer);
+  if (cur !== 'agmsg' && cur !== '') return refuse('draft', 'the box holds something other than our word; left alone');
+  try { p.composer.value = ''; } catch (e) { return refuse('ui_error', String(e), true); }
+  delay(0.2);
+  return emit({ ok: true, cleared: boxState(p.composer).state === 'empty' });
+}
+
+// ---- list: elements, never text content --------------------------------------
+function listElements() {
+  var se = Application('System Events');
+  var procs;
+  try { procs = skydiveProcesses(se); } catch (e) { var c = classifyError(e); return refuse(c.reason, c.detail); }
+  if (procs.length !== 1) return refuse('closed', 'Skydive is not running exactly once');
+  var proc = procs[0];
+  var out = { mode: 'list', elements: [] };
+  try {
+    var wins = proc.windows();
+    for (var w = 0; w < wins.length; w++) {
+      (function (wi) {
+        walk(wins[wi], 0, function (el) {
+          var role = safe(function () { return el.role(); }, null);
+          var o = { window: wi, role: role, subrole: safe(function () { return el.subrole(); }, null),
+                    description: safe(function () { return el.description(); }, null),
+                    enabled: safe(function () { return el.enabled(); }, null),
+                    focused: attr(el, 'AXFocused'),
+                    actions: safe(function () { return el.actions().map(function (a) { return a.name(); }); }, []) };
+          if (role === 'AXButton') o.title = safe(function () { return el.title(); }, null);
+          if (role === 'AXTextArea' || role === 'AXTextField') {
+            var v = valueOf(el);
+            o.empty = v === null ? null : v === '';
+            o.chars = v === null ? null : v.length;
+            o.value_settable = safe(function () { return el.attributes.byName('AXValue').settable(); }, null);
+            o.focused_settable = safe(function () { return el.attributes.byName('AXFocused').settable(); }, null);
+          }
+          out.elements.push(o);
+        });
+      })(w);
+    }
+  } catch (e) { var k = classifyError(e); return refuse(k.reason, k.detail); }
+  return emit(out);
+}
+
+function run(argv) {
+  var mode = argv[0] || '';
+  if (mode === 'probe') return probe();
+  if (mode === 'list') return listElements();
+  if (mode === 'submit') return submit();
+  if (mode === 'type-test') return typeTest(argv[1] || '--newline');
+  if (mode === 'clear-exact') return clearExact();
+  if (mode === 'value-set') return valueSet();
+  if (mode === 'value-clear') return valueClear();
+  return emit({ ok: false, reason: 'usage', detail: 'probe | list | submit | type-test [--newline|--shift-return] | clear-exact | value-set | value-clear' });
+}

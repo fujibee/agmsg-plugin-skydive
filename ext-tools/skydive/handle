@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# handle -- hand one agmsg message to the Skydive desktop agent and reply with
+# the outcome. No outside program is used: the UI step is submit.js (run by
+# osascript); the answer is a file Skydive itself writes where the task asks
+# (this member's answers folder). Skydive's own task store is never opened.
+# See USAGE.md and SETUP.md.
+#
+# Rules this file keeps (each is covered by tests/test_ext_tool_skydive_handle.bats):
+#  - One message is never submitted twice, also after a crash. The ledger row
+#    (our own ID, a tag, the exact request text) is written durably BEFORE the
+#    UI step runs, so the ID always exists. After a crash the answer file is
+#    looked for by the tag; found: it is the answer; not found: the reply says
+#    it is not known whether the task reached Skydive, and a late answer is
+#    still picked up. Nothing is resubmitted.
+#  - Every message gets an answer or a stated unknown, and the ID is in every
+#    reply that is not final.
+#  - agmsg runs handle once per message and never delivers it again, so the
+#    ledger is reachable from the SENDER: every reply ends with one line per
+#    earlier open message of that sender, and the body "pending" lists them.
+#  - One task at a time: an own lock; Skydive's own busy/draft state is checked
+#    by submit.js. Busy is an immediate reply, never a queue.
+#  - Skydive's own prompts are never answered by this adapter.
+#  - A closed row (answered) older than 30 days is pruned; an open row older
+#    than 7 days is closed as unknown, stated once.
+
+_src="${BASH_SOURCE[0]}"
+case "$_src" in */*) SCRIPT_DIR="${_src%/*}" ;; *) SCRIPT_DIR="." ;; esac
+SD_SCRIPT_DIR="$SCRIPT_DIR"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/_lib.sh"
+
+fail() { printf '%s\n' "$(_sd_one_line "skydive: $*")" >&2; exit 1; }
+
+NOTE_ON=0; NOTE=""
+say() {
+  printf '%s\n' "$1"
+  if [ "$NOTE_ON" = 1 ]; then
+    build_note
+    [ -z "$NOTE" ] || printf '%s\n' "$NOTE"
+  fi
+  exit 0
+}
+
+IFS= read -r -d '' input || true
+fields="$(jq -j '
+  (.config_path // "") + "\u001f" + (.from // "") + "\u001f" + (.message_id // "") + "\u001f"
+  + ((.body // "") | if type == "string" then . else tojson end)' <<<"$input" 2>/dev/null)" ||
+  fail "request is not valid JSON"
+config_path="${fields%%"$US"*}"; rest="${fields#*"$US"}"
+from="${rest%%"$US"*}"; rest="${rest#*"$US"}"
+message_id="${rest%%"$US"*}"; body="${rest#*"$US"}"
+
+[ -n "$config_path" ] || fail "request carries no config_path"
+[ -f "$config_path" ] || fail "member config not found"
+
+deadline=$((SECONDS + SKYDIVE_WAIT_LIMIT))
+remaining() { local r=$((deadline - SECONDS)); [ "$r" -ge 1 ] || r=1; printf '%s' "$r"; }
+
+umask 077
+state_dir="${config_path%.conf}.skydive"
+ledger="$state_dir/ledger"
+# The member's folders, parent first: never a link (dangling ones included), created on their own (no -p),
+# this user's own, then 0700. Skydive writes the answer into the answers folder as the task asks.
+SD_ANSWER_DIR="$state_dir/answers"
+for _d in "$state_dir" "$ledger" "$SD_ANSWER_DIR"; do
+  _why="$(_sd_own_dir "$_d")" || fail "$_why"
+done
+NOTE_ON=1
+out="$(mktemp "${TMPDIR:-/tmp}/agmsg-skydive.XXXXXX")" || fail "cannot create a temp file"
+req_file="$out.req"
+lock_held=0
+cleanup() {
+  rm -f "$out" "$req_file"
+  if [ "$lock_held" = 1 ]; then rm -f "$state_dir/lock/pid"; rmdir "$state_dir/lock" 2>/dev/null; fi
+}
+trap cleanup EXIT
+
+list_rows() {   # <grep args...>: row files matching, one per line
+  find "$ledger" -maxdepth 1 -type f ! -name '*.tmp.*' -exec grep -l "$@" {} + 2>/dev/null
+}
+
+# Is another handle (not this process) in the middle of a submit?
+other_submit_live() {
+  local holder
+  holder="$(cat "$state_dir/lock/pid" 2>/dev/null || true)"
+  [ -n "$holder" ] && [ "$holder" != "$$" ] && kill -0 "$holder" 2>/dev/null
+}
+
+close_row() {   # <state> <reason>   (the row in r_*; file in $row_file)
+  r_state="$1"; r_reason="$2"; r_answered=1
+  _sd_row_save "$row_file"
+}
+
+# One look for the row's answer file; closes the row when an answer is there
+# and sets SD_STATUS (result | failed | pending | problem).
+look_and_update() {
+  _sd_answer_once "$r_tag"
+  case "$SD_STATUS" in
+    result|failed) close_row submitted "" ;;
+    problem) close_row unknown "$SD_TEXT" ;;
+  esac
+}
+
+# Reply for the current SD_STATUS of the row in r_*.
+render() {
+  case "$SD_STATUS" in
+    result)
+      say "skydive result ($r_id):
+$SD_TEXT
+(The model's own words, written by Skydive to the answer file. Check anything important at the source.)" ;;
+    failed)
+      say "skydive: failed ($r_id)${SD_TEXT:+: $(_sd_one_line "$SD_TEXT")}" ;;
+    problem)
+      say "skydive: unknown (ticket $r_id). $(_sd_one_line "$SD_TEXT"). It is not resubmitted. Check Skydive on the Mac." ;;
+    pending)
+      case "$r_state" in
+        submitting|unknown)
+          say "skydive: not known whether it reached Skydive (ticket $r_id): no answer has come back. It is not resubmitted. Check Skydive on the Mac; if it did reach it, send 'result $r_id' later and the answer is picked up." ;;
+      esac
+      if [ -e "$SD_ANSWER_DIR/$r_tag.part" ]; then
+        say "skydive: Skydive began an answer but has not finished it. Ticket $r_id. Send 'result $r_id' later. Nothing is resent."
+      fi
+      say "skydive: no answer yet. Ticket $r_id. If Skydive asks something, it is answered on the Mac, in Skydive's window. Send 'result $r_id' later to fetch the answer. Nothing is resent." ;;
+  esac
+}
+
+# NOTE = one line per earlier message of this sender that is still open.
+build_note() {
+  local f id line old_open
+  NOTE=""
+  old_open="$(find "$ledger" -maxdepth 1 -type f ! -name '*.tmp.*' -mtime +7 -exec grep -L -x 'answered=1' {} + 2>/dev/null || true)"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    id="${f##*/}"
+    [ "$id" != "${mid:-}" ] || continue
+    _sd_row_load "$f" || continue
+    [ "$r_answered" != 1 ] || continue
+    row_file="$f"
+    if [ -n "$old_open" ] && printf '%s\n' "$old_open" | grep -q -x -F "$f"; then
+      close_row unknown "open for more than 7 days"
+      line="earlier message $id: open for more than 7 days, closed as unknown (ticket $r_id). Check Skydive on the Mac."
+    elif [ "$r_state" = submitting ] && other_submit_live; then
+      line="earlier message $id: being submitted right now."
+    else
+      _sd_answer_once "$r_tag"
+      case "$SD_STATUS" in
+        result|failed) line="earlier message $id: answered, ticket $r_id. Send 'result $r_id' for the answer." ;;
+        problem) close_row unknown "$SD_TEXT"; line="earlier message $id: unknown (ticket $r_id). $(_sd_one_line "$SD_TEXT")." ;;
+        *) case "$r_state" in
+             submitting|unknown) line="earlier message $id: not known whether it reached Skydive (ticket $r_id); never resubmitted. Send 'result $r_id' to look again." ;;
+             *) line="earlier message $id: no answer yet, ticket $r_id. Send 'result $r_id' for the answer." ;;
+           esac ;;
+      esac
+    fi
+    NOTE="${NOTE:+$NOTE
+}$line"
+  done < <(list_rows -x -F "from=$from")
+}
+
+prune_ledger() {
+  find "$ledger" -maxdepth 1 -type f ! -name '*.tmp.*' -mtime +30 -exec grep -q -x 'answered=1' {} \; -delete 2>/dev/null || true
+  # Answer files are kept as long as a closed row may still be asked for: 30 days.
+  find "$SD_ANSWER_DIR" -maxdepth 1 -type f -mtime +30 \( -name 'agmsg-*.txt' -o -name 'agmsg-*.part' \) -delete 2>/dev/null || true
+}
+
+refusal_text() {   # <reason> <detail>
+  case "$1" in
+    closed) printf '%s' "Skydive is not open. Open it, then send the task again." ;;
+    twice) printf '%s' "Skydive is running more than once. Quit the extra one, then send the task again." ;;
+    accessibility_denied) printf '%s' "macOS Accessibility is not allowed for the app that runs this adapter (see SETUP.md)." ;;
+    automation_denied) printf '%s' "macOS Automation (control of System Events) is not allowed for the app that runs this adapter (see SETUP.md)." ;;
+    busy) printf '%s' "Skydive is working on something. Send the task again when it is done." ;;
+    draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone." ;;
+    no_composer) printf '%s' "Skydive's input box was not found. Open Skydive's control screen, then send the task again." ;;
+    state_unknown) printf '%s' "Skydive's state could not be told (an app update may have changed its menus)." ;;
+    multiline) printf '%s' "A line break in the task would be typed as Return; the task must be one line. Nothing was typed." ;;
+    box_unclear) printf '%s' "Skydive's input box could not be read reliably (its readings disagree); nothing was typed." ;;
+    focus_not_taken) printf '%s' "Skydive's input box would not take the keyboard focus; nothing was typed." ;;
+    front_changed) printf '%s' "Another app came to the front while typing, so typing stopped; no Return was pressed." ;;
+    focus_lost) printf '%s' "The input box lost the keyboard focus while typing, so typing stopped; no Return was pressed." ;;
+    value_mismatch) printf '%s' "The input box did not hold exactly the task after typing; no Return was pressed." ;;
+    became_busy) printf '%s' "Skydive started something else before Return; no Return was pressed." ;;
+    *) printf '%s' "$1: $(_sd_one_line "$2")" ;;
+  esac
+}
+
+# ---- what is being asked -------------------------------------------------
+body="${body#"${body%%[![:space:]]*}"}"; body="${body%"${body##*[![:space:]]}"}"
+mid=""
+row_file=""
+case "$body" in
+  pending)
+    prune_ledger
+    build_note
+    NOTE_ON=0
+    [ -n "$NOTE" ] || say "skydive: no open messages from you."
+    say "skydive: open messages from you:
+$NOTE" ;;
+  result\ SD[0-9][0-9][0-9][0-9][0-9][0-9])
+    t="${body#result }"
+    f="$(list_rows -x -F "id=$t" | head -1)"
+    [ -n "$f" ] || say "skydive: unknown ticket $t (this member has no such message)."
+    mid="${f##*/}"
+    row_file="$f"
+    _sd_row_load "$f"
+    if [ "$r_state" = refused ]; then say "skydive: not submitted. $r_reason"; fi
+    look_and_update
+    render ;;
+esac
+
+task="$body"
+[ -n "$task" ] || say "skydive: refused. The task is empty; nothing was sent to Skydive."
+if [ "$SKYDIVE_ONE_LINE" = 1 ]; then
+  case "$task" in
+    *$'\n'*|*$'\r'*) say "skydive: refused. A task must be one line; nothing was sent to Skydive." ;;
+  esac
+fi
+[ "${#task}" -le "$SKYDIVE_MAX_TASK_CHARS" ] ||
+  say "skydive: refused. A task is at most $SKYDIVE_MAX_TASK_CHARS characters; nothing was sent to Skydive."
+[ -n "$message_id" ] || fail "request carries no message_id, so a double submit could not be ruled out"
+mid="$(printf '%s' "$message_id" | tr -c 'A-Za-z0-9._-' '_')"
+row_file="$ledger/$mid"
+
+# ---- this message was seen before: never submit again ----------------------
+if [ -f "$row_file" ]; then
+  _sd_row_load "$row_file"
+  case "$r_state" in
+    refused) say "skydive: not submitted. $r_reason" ;;
+  esac
+  look_and_update
+  render
+fi
+
+# ---- a new message: one task at a time ------------------------------------
+if ! mkdir "$state_dir/lock" 2>/dev/null; then
+  holder="$(cat "$state_dir/lock/pid" 2>/dev/null || true)"
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+    say "skydive: busy. Another task is being handled; nothing was sent to Skydive. Send it again when that one is done."
+  fi
+  # No pid yet: the holder may be between mkdir and writing it. Busy, unless
+  # the lock directory is older than the longest wait plus a minute (3 min).
+  if [ -z "$holder" ] && [ -z "$(find "$state_dir/lock" -maxdepth 0 -mmin +3 2>/dev/null)" ]; then
+    say "skydive: busy. Another task is being handled; nothing was sent to Skydive. Send it again when that one is done."
+  fi
+  rm -f "$state_dir/lock/pid"; rmdir "$state_dir/lock" 2>/dev/null
+  mkdir "$state_dir/lock" 2>/dev/null ||
+    say "skydive: busy. Another task is being handled; nothing was sent to Skydive. Send it again when that one is done."
+fi
+lock_held=1
+printf '%s\n' "$$" > "$state_dir/lock/pid"
+prune_ledger
+
+_sd_row_clear
+r_id="$(_sd_new_id)"
+while [ -n "$(list_rows -x -F "id=$r_id" | head -1)" ]; do r_id="$(_sd_new_id)"; done
+r_tag="$(_sd_new_tag)"
+r_from="$from"
+r_task="$task"
+r_request="$(_sd_request_text "$task" "$r_tag")"
+r_state=submitting
+# Written durably BEFORE the UI step runs. If either write fails, nothing is typed.
+_sd_row_save "$row_file" ||
+  say "skydive: not submitted. The adapter could not record the task before typing it, so nothing was sent to Skydive."
+want_id="$r_id" want_tag="$r_tag" want_from="$r_from" want_request="$r_request" want_task="$r_task"
+_sd_row_is "$row_file" submitting "$want_id" "$want_tag" "$want_from" "$want_request" "$want_task" ||
+  say "skydive: not submitted. The adapter could not read back its record of the task, so nothing was sent to Skydive."
+printf '%s' "$r_request" > "$req_file" ||
+  { close_row refused "the request could not be written for the UI step"; say "skydive: not submitted. The request could not be prepared, so nothing was sent to Skydive."; }
+lim=$(( $(remaining) < 45 ? $(remaining) : 45 ))
+_sd_run_limited "$lim" "$out" "$req_file" "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" submit
+j="$(jq -j '((.ok | tostring) // "") + "\u001f" + (.state // "") + "\u001f" + (.reason // "") + "\u001f" + (.detail // "") + "\u001f" + ((.text_left // false) | tostring)' "$out" 2>/dev/null)" || j=""
+s_ok="${j%%"$US"*}"; j="${j#*"$US"}"
+s_state="${j%%"$US"*}"; j="${j#*"$US"}"
+s_reason="${j%%"$US"*}"; j="${j#*"$US"}"
+s_detail="${j%%"$US"*}"; s_left="${j#*"$US"}"
+
+if [ "$s_ok" = true ] && [ "$s_state" = submitted ]; then
+  r_state=submitted
+  _sd_row_save "$row_file"
+  _sd_wait_answer "$r_tag" "$(remaining)"
+  look_and_update
+  render
+fi
+
+# Only a clear refusal (ok false, a reason, not uncertain, not after Return) is "not submitted"; anything
+# ambiguous goes down the unknown path below and is never resubmitted.
+if [ "$s_ok" = false ] && [ -n "$s_reason" ] && [ "$s_reason" != return_not_taken ] && [ "$s_state" != uncertain ]; then
+  # Refused by the UI step: Return was not pressed, nothing was submitted.
+  txt="$(refusal_text "$s_reason" "$s_detail")"
+  if [ "$s_left" = true ]; then
+    txt="$txt Return was not pressed, but the task text may still be in Skydive's input box; it blocks the next task until a person clears it."
+  fi
+  close_row refused "$txt"
+  say "skydive: not submitted. $txt"
+fi
+
+# The UI step did not answer cleanly (killed, bad output, or uncertain after
+# Return started): look for an answer file a little while, never resubmit. The
+# row stays open, so a late answer is still picked up with 'result ID'.
+_sd_wait_answer "$r_tag" 8
+look_and_update
+case "$SD_STATUS" in
+  result|failed|problem) render ;;
+esac
+r_state=unknown
+_sd_row_save "$row_file"
+if [ "$s_reason" = return_not_taken ]; then
+  say "skydive: may not have been submitted (ticket $r_id). Return was posted but the input box still held the task text, and no answer has come back. The text may be left in the input box; a person must clear it. It is not resubmitted; if it did go in, 'result $r_id' picks up the answer later."
+fi
+render
