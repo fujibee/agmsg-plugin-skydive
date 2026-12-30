@@ -1,29 +1,15 @@
 # agmsg plugin for Skydive
 
-Unofficial: not affiliated with or endorsed by OpenAI. No logo, colours or screens of OpenAI's are used.
-
-> **Use at your own risk.**
-> - It **can break with a Skydive update**: it drives Skydive's window through
->   macOS Accessibility, which is not a documented interface.
->   It never opens Skydive's own task store: Skydive writes the answer to a
->   file the task names.
-> - It **controls your whole Mac as you.** Skydive can see and act on the whole
->   desktop, and this plugin lets an agent send it a request. It **may act
->   without asking** when your agent sends it one. Anything it does counts as
->   your own action, outside the sending agent's own sandbox and permission
->   checks.
-> - If you have more than one account signed in somewhere, name the account in
->   the request. In one real run, a task that named none was done under another
->   of the person's accounts.
-> - A task uses your Skydive allowance, and an answer is what the model says:
->   check anything important at the source.
+> Unofficial: not affiliated with or endorsed by OpenAI. It controls your Mac as
+> you, through Skydive. Use at your own risk.
 
 An [agmsg](https://github.com/fujibee/agmsg) plugin with one ext-tool,
 `skydive`. An ext-tool is a program that joins a team as a member; sending it a
 message runs it. A `skydive` member hands each message to the Skydive desktop
-agent as one task and replies with what came back: the answer, a failure, "still
-running" with an ID to fetch it later, or a stated "unknown". A message is never
-submitted twice, also after a crash.
+agent as one task and replies with what came back: the answer, a failure, "no
+answer yet" with an ID to fetch it later, or a stated "unknown". The plugin does
+not resend a message by itself, even after a crash. Name the account in a task
+when more than one is signed in.
 
 ## What it needs
 
@@ -77,21 +63,20 @@ Setup is `check app`, `check accessibility`, `save`, and one real, harmless
 ## What we measured
 
 On one Mac, on 2026-12-30, with agmsg 1.10.0, the agent sending from Claude Code
-in Terminal, and Skydive in the background in the ChatGPT desktop app:
+in Terminal, and Skydive in the background in the ChatGPT desktop app. Four tasks
+in a demo expense app (fix one amount, save, check the total), two in Japanese
+and two in English, each in an app screen of the same language:
 
-- The setup test task ("Answer with exactly the word ready"): answered.
-- Two tasks in a demo expense app, each one line in Japanese, with the app's own
-  screen in Japanese: fix one amount, save, and check the total. Both were
-  answered correctly, in 38 s and 37 s from the request to the reply. The text
-  arrived intact, and the steps inside the app took about 3 s.
-- One refusal before anything was typed: Skydive's state could not be read once,
-  with another app in front on two screens. The same task went through two
-  minutes later. Since then the adapter reads the state again for up to 5 s
+- All four were answered correctly, 37 s to 49 s from the request to the reply.
+  The text arrived intact in both languages.
+- Before those, one task was refused before anything was typed, because
+  Skydive's state could not be read once. The same task went through two
+  minutes later. Since then the plugin reads the state again for up to 5 s
   before refusing.
 
-Not shown yet: other macOS or Skydive versions, an English task in an English
-app through Claude Code, and whether Skydive asks before it saves a change.
-The unit tests run against a fake `osascript` that writes the answer file.
+Not shown yet: other macOS or Skydive versions, and whether Skydive asks before
+it saves a change. The unit tests run against a fake `osascript` that writes the
+answer file.
 
 ## Tests
 

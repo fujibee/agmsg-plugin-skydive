@@ -56,8 +56,8 @@ Skydive's own prompts.
 | `skydive: unknown (ticket ID)` | The answer file could not be read safely (for example it is a link). It is never sent again; check Skydive. |
 | `skydive: refused` | The task is not one line of acceptable text. |
 
-A message is never submitted twice, including after a crash or when the same
-message is delivered again; a repeat just fetches the answer for the first
+The plugin does not resend a message by itself, even after a crash or when the
+same message is delivered again; a repeat just fetches the answer for the first
 submit.
 
 ## Open messages
