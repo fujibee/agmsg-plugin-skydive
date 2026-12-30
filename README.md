@@ -23,16 +23,24 @@ when more than one is signed in.
 
 ## Install
 
+The easiest way is to ask your agent in plain words, in a session where agmsg
+works, for example: "Install the agmsg plugin
+fujibee/agmsg-plugin-skydive@<commit> and add Skydive to my team." The agent
+shows what the plugin adds and asks before anything is installed.
+
+To install it yourself from a terminal (no `agmsg` on your PATH is needed):
+
 ```
-agmsg plugin install fujibee/agmsg-plugin-skydive@<commit>
+npx agmsg plugin install fujibee/agmsg-plugin-skydive@<commit>
 ```
 
 agmsg shows the source, the commit, the driver it adds (`ext-tools/skydive`) and
-the files that can run, then asks `y/N`. Pin a full commit SHA. Then join a team
-as the member `skydive` and follow `SETUP.md` (an agent walks you through it):
+the files that can run, then asks `y/N`. Pin a full commit SHA. Then ask your
+agent to join it to a team, for example: "Add skydive to the team <team>." The
+agent follows `SETUP.md` with you. What it runs is:
 
 ```
-agmsg join <team> skydive ext-tool --tool skydive
+bash ~/.agents/skills/agmsg/scripts/join.sh <team> skydive ext-tool --tool skydive
 ```
 
 Setup is `check app`, `check accessibility`, `save`, and one real, harmless
@@ -47,7 +55,7 @@ Setup is `check app`, `check accessibility`, `save`, and one real, harmless
   per event, 25 ms apart; Skydive stays in the background). Before each piece it
   checks that the front app and the focus are unchanged. It reads the box back,
   and posts one Return only if the text is exact. It claims "submitted" only after
-  Return is seen to take. Not yet shown to work on a real machine (see below).
+  Return is seen to take.
 - Answer: the typed task asks Skydive to write its answer as plain text into
   `<answers>/<tag>.part` and rename it to `<tag>.txt` (`FAIL <reason>` if it
   cannot finish). The answers folder is the member's own (mode 0700, never a

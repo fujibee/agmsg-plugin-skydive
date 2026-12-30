@@ -5,7 +5,7 @@ not made or endorsed by OpenAI. It can break with a Skydive update. It controls
 your whole Mac as you, and it may act without asking when your agent sends it a
 request. Use it at your own risk.
 
-Read this when `join <team> <name> ext-tool --tool skydive` stops because no
+Read this when `join.sh <team> <name> ext-tool --tool skydive` stops because no
 member config exists yet. This is a guide for YOU (the agent) to follow
 while talking to the user, one numbered step at a time. `setup` itself asks
 nothing: you run it, read its JSON, and decide what to say next.
