@@ -230,6 +230,27 @@ kill_hanging() {
   has "no Stop Skydive item in the Session menu"
 }
 
+@test "skydive handle: a missing input box says what was seen instead, nothing typed" {
+  printf 'refused' > "$D/submit_mode"
+  printf 'no_composer' > "$D/refuse_reason"
+  printf 'the Instructions input was not found; seen: windows 0; text areas none; Session menu Stop Skydive (off), Show Composer (off); Show Composer disabled' > "$D/refuse_detail"
+  ask alice "task" m-nc
+  has "skydive: not submitted."
+  has "nothing was typed"
+  has "What was seen: windows 0; text areas none; Session menu Stop Skydive (off), Show Composer (off); Show Composer disabled."
+  has "may be on another desktop or minimized"
+  [ "$(submits)" -eq 1 ]
+}
+
+@test "skydive handle: a missing input box without a seen part still gives the plain reason" {
+  printf 'refused' > "$D/submit_mode"
+  printf 'no_composer' > "$D/refuse_reason"
+  printf 'the Instructions input was not found' > "$D/refuse_detail"
+  ask alice "task" m-nc2
+  has "Skydive's input box was not found, so nothing was typed."
+  [ "${output#*What was seen}" = "$output" ]
+}
+
 @test "skydive handle: a refusal after the text may be in the box says so" {
   printf 'refused' > "$D/submit_mode"
   printf 'value_mismatch' > "$D/refuse_reason"
