@@ -620,7 +620,20 @@ function returnTaken(proc, composer) {
 
 // Find Skydive, check it is ready for typing (idle, composer found, box empty).
 // Returns { se, proc, pid, composer } or { refusal: <json string> }.
+// Is the Mac's screen locked? Read from the login session (no Accessibility needed). Unknown = null.
+ObjC.bindFunction('CGSessionCopyCurrentDictionary', ['id', []]);
+function screenLocked() {
+  return safe(function () {
+    var d = $.CGSessionCopyCurrentDictionary();
+    if (!d || d.isNil()) return null;
+    var v = d.objectForKey('CGSSessionScreenIsLocked');
+    return (v && !v.isNil()) ? ObjC.unwrap(v) === true : false;
+  }, null);
+}
+
 function prepare(wantEmpty) {
+  // A locked screen hides Skydive's window; say so plainly. Nothing tries to get round the lock.
+  if (screenLocked() === true) return { refusal: refuse('screen_locked', 'the Mac\u2019s screen is locked') };
   var se = Application('System Events');
   var procs;
   try { procs = skydiveProcesses(se); } catch (e) { var c = classifyError(e); return { refusal: refuse(c.reason, c.detail) }; }

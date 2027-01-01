@@ -172,6 +172,7 @@ refusal_text() {   # <reason> <detail>
     accessibility_denied) printf '%s' "macOS Accessibility is not allowed for the app this message was sent from (the adapter runs inside the sender's process); nothing was touched. Send it from an app that has the permission (see SETUP.md)." ;;
     automation_denied) printf '%s' "macOS Automation (control of System Events) is not allowed for the app that runs this adapter (see SETUP.md)." ;;
     busy) printf '%s' "Skydive is working on something. Send the task again when it is done." ;;
+    screen_locked) printf '%s' "The Mac's screen is locked, so Skydive's window cannot be reached; nothing was typed. Send it again once the screen is unlocked." ;;
     draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone. Send 'clear' to clear it (its text is saved to a file first)." ;;
     person_busy) printf '%s' "Somebody kept using the keyboard or mouse on the Mac, so the task was not put in." ;;
     out_of_time) printf '%s' "The time for this message ran out before the task could be sent; nothing was sent." ;;
