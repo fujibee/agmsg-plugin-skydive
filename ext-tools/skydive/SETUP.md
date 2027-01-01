@@ -51,7 +51,10 @@ There is nothing to install.
    rather than in the middle of a task. Tell the person to allow it, and to
    switch on that app under System Settings, Privacy and Security,
    Accessibility. Run the check again until `"ok":true`. Do not change system
-   settings yourself.
+   settings yourself. The adapter runs inside the process of whoever sends to
+   the member, so the permission belongs to the sender's app: a message sent
+   from an app without it is answered with `accessibility_denied` and nothing
+   is touched. Send tasks from the app that passed this check.
 3. **Save the member config** (only works after steps 1 and 2 pass):
    ```
    bash <skill-root>/scripts/ext-tool.sh setup <team> <name> skydive save
