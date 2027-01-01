@@ -161,7 +161,7 @@ function findComposer(proc) {
 // the input box is missing the state of the app is on record without anyone having
 // to look at the screen: how many windows the accessibility tree lists (a window on
 // another desktop Space or minimized may not be listed), whether they are minimized,
-// the text areas by their labels down to 14 levels (the composer search stops at 9),
+// the first five text areas by their labels down to 14 levels (the composer search stops at 9),
 // and the Session menu as it reads.
 function seenWithoutComposer(proc, showState) {
   var wins = safe(function () { return proc.windows(); }, []);
@@ -171,15 +171,16 @@ function seenWithoutComposer(proc, showState) {
   if (mins) parts.push('minimized ' + mins);
   var areas = [];
   var deep = function (el, depth) {
+    if (areas.length >= 5) return;
     if (safe(function () { return el.role(); }, '') === 'AXTextArea') {
       var d = safe(function () { return el.description(); }, '');
       areas.push((d === '' ? '(no label)' : d) + ' at level ' + depth);
     }
     if (depth >= 14 || areas.length >= 5) return;
     var kids = safe(function () { return el.uiElements(); }, []);
-    for (var k = 0; k < kids.length; k++) deep(kids[k], depth + 1);
+    for (var k = 0; k < kids.length && areas.length < 5; k++) deep(kids[k], depth + 1);
   };
-  for (var w = 0; w < wins.length; w++) deep(wins[w], 0);
+  for (var w = 0; w < wins.length && areas.length < 5; w++) deep(wins[w], 0);
   parts.push('text areas ' + (areas.length ? areas.join(', ') : 'none'));
   var items = sessionItems(proc).filter(function (it) { return it.name; }).slice(0, 12).map(function (it) {
     return it.name + (it.enabled === true ? '' : it.enabled === false ? ' (off)' : ' (?)');
