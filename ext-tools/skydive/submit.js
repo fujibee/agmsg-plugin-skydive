@@ -774,6 +774,20 @@ function stopBeforeReturn(ctx, reason, detail, extra) {
   return { done: foreign, retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
 }
 
+// The box does not hold exactly the task after typing (right after it, or after the idle wait).
+// Measured live: after the shortened value went in and the last character was typed, the box held
+// only that character: the app dropped the set value, so the next try types key by key. Either way
+// such a mismatch is retried once per message, no more.
+function afterTypedMismatch(ctx, base, method, tail, detail) {
+  if (method === 'value+keys') {
+    var nowT = valueOf(ctx.composer);
+    if (typeof nowT === 'string' && nowT.indexOf(ctx.request.substring(0, ctx.request.length - tail.length)) !== 0) { TYPED_ONLY = true; base.set_value_lost = true; }
+  }
+  var rm = stopBeforeReturn(ctx, 'value_mismatch', detail, base);
+  if (MISMATCH_RETRY_USED) rm.retry = false; else MISMATCH_RETRY_USED = true;
+  return rm;
+}
+
 function outOfTime(ctx, base) { return stopBeforeReturn(ctx, 'out_of_time', 'the time for this message ran out before sending; nothing was sent', base); }
 
 // Is the blank-only content still blank-only right now? (whitespace and invisible characters)
@@ -881,21 +895,10 @@ function tryOnce(request, ownPath) {
     return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base);
   }
   delay(0.2);
-  if (valueOf(composer) !== request) {
-    // Measured live: after the shortened value went in and the last character was typed, the box
-    // held only that character. The app dropped the set value, so the next try types key by key.
-    if (method === 'value+keys') {
-      var nowT = valueOf(composer);
-      if (typeof nowT === 'string' && nowT.indexOf(request.substring(0, request.length - tail.length)) !== 0) { TYPED_ONLY = true; base.set_value_lost = true; }
-    }
-    var rm = stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed', base);
-    // One retry per message for a box that did not match after typing, no more.
-    if (MISMATCH_RETRY_USED) rm.retry = false; else MISMATCH_RETRY_USED = true;
-    return rm;
-  }
+  if (valueOf(composer) !== request) return afterTypedMismatch(ctx, base, method, tail, 'the input box does not hold exactly the task; Return not pressed');
   var idle2 = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
   if (!idle2.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before Return (last state: ' + idle2.last + '); Return not pressed', base);
-  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed', base);
+  if (valueOf(composer) !== request) return afterTypedMismatch(ctx, base, method, tail, 'the input box no longer holds exactly the task after the idle wait; Return not pressed');
   var last = stillSafe(se, composer, frontBefore, seen);
   if (last) return stopBeforeReturn(ctx, last, 'Return not pressed', base);
   if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
@@ -1033,6 +1036,17 @@ function selftest() {
   var f11 = fakeBox('.');
   stopBeforeReturn({ request: 'do it.', ownPath: null, composer: f11.el, wrote: true, put: ['do it.'], tailPosted: '.', tailAt: Date.now() - 3000 }, 'value_mismatch', 'x', null);
   eq('no clock, tail left alone', [f11.v, f11.writes], ['.', 0]);
+  // A dropped set value found after typing or after the idle wait (same handler): the first switches
+  // to key by key and may be retried; the second may not.
+  idleNow = function () { return 999; };
+  TYPED_ONLY = false; MISMATCH_RETRY_USED = false;
+  var f12 = fakeBox('.');
+  var r12 = afterTypedMismatch({ request: 'do it.', ownPath: null, composer: f12.el, wrote: true, put: ['do it.', 'do it'], tailPosted: '.', tailAt: Date.now() - 2000 }, {}, 'value+keys', '.', 'after the idle wait');
+  eq('first mismatch: typed, retry', [TYPED_ONLY, r12.retry, f12.v], [true, true, '']);
+  var f13 = fakeBox('.');
+  var r13 = afterTypedMismatch({ request: 'do it.', ownPath: null, composer: f13.el, wrote: true, put: ['do it.', 'do it'], tailPosted: '.', tailAt: Date.now() - 2000 }, {}, 'value+keys', '.', 'after the idle wait');
+  eq('second mismatch: no retry', r13.retry, false);
+  TYPED_ONLY = false; MISMATCH_RETRY_USED = false;
   idleNow = function () { return personIdleSeconds(); };
   // A blank box that became a draft is judged on the value now.
   eq('stale blank now a draft', isRecordedRest(' hi', null) || isBlankOnly(' hi'), false);
