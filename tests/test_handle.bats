@@ -509,6 +509,7 @@ kill_hanging() {
   ask alice "task" m-tries
   has "lost the keyboard focus"
   has "(Tried 3 times.)"
+  has "(Last way tried: value+keys.)"
   [ "${output#*may still be in Skydive}" = "$output" ]
   printf 'true' > "$D/text_left"
   ask alice "task" m-left
@@ -533,6 +534,30 @@ kill_hanging() {
   ask alice "clear" m-clear-3
   has "was not touched"
   has "working on something"
+}
+
+@test "skydive handle: a sender without Accessibility is told so, and nothing is touched" {
+  printf 'ax' > "$D/clear_mode"
+  ask alice "clear" m-clear-ax
+  has "was not touched"
+  has "the app this message was sent from"
+  [ ! -e "$(cat "$D/last_save")" ]
+  printf 'refused' > "$D/submit_mode"
+  printf 'accessibility_denied' > "$D/refuse_reason"
+  ask alice "Answer with the word ok" m-ax-task
+  has "not submitted"
+  has "the app this message was sent from"
+}
+
+@test "skydive submit.js: an uncaught error still answers with JSON (here: no Accessibility in this shell)" {
+  [ "$(uname -s)" = Darwin ] || skip "osascript is macOS only"
+  # Only where this process has no Accessibility: the error then comes before any action.
+  run /usr/bin/osascript -l JavaScript -e 'Application("System Events").processes[0].uiElements.length'
+  case "$output" in *-25211*) ;; *) skip "not provably without Accessibility; the real script could act on Skydive" ;; esac
+  run /usr/bin/osascript -l JavaScript "$BATS_TEST_DIRNAME/../ext-tools/skydive/submit.js" clear-box "$T/never-written.txt"
+  [ "$status" -eq 0 ]
+  has '"reason":"accessibility_denied"'
+  [ ! -e "$T/never-written.txt" ]
 }
 
 @test "skydive submit.js: the decisions that need no Skydive (send button, press outcome, own text, record match, retry list)" {

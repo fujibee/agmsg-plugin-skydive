@@ -725,6 +725,7 @@ function waitIdleTwice(proc, maxS) {
 // clearing: the outcome is reported (submitted, return_not_taken, uncertain) and the adapter
 // never resubmits.
 var SENT = false;
+var TYPED_ONLY = false;  // set when the app dropped a set value; later tries of this message type key by key
 var DEADLINE = 0;          // ms since epoch; nothing is put in or sent after it
 var SEND_RESERVE_S = 6;    // time kept for the send and its check (returnTaken looks up to 3 s)
 function secondsLeft() { return (DEADLINE - Date.now()) / 1000; }
@@ -735,22 +736,38 @@ function parsed(s) { try { return JSON.parse(s); } catch (e) { return { ok: fals
 
 // A stop before the send: clear our own text, keep a record only of residue proven ours, and say
 // whether it may be tried again. Never called once SENT is true.
-// `how` says what may be cleared:
-//   'exact'  only a value that is exactly one we set (ctx.put): the usual case.
-//   'prefix' a prefix of the request: only after typing key by key stopped part way.
-//   'none'   the box was seen to hold something we did not put there: it is left alone, no record.
-// Before our first write (ctx.wrote false) nothing is ever cleared.
-function stopBeforeReturn(ctx, reason, detail, extra, how) {
-  var mode = how || 'exact';
-  var c;
+// What is ours after a stop: a value exactly as this try set it (ctx.put), or any part of the task
+// (a piece of the request: a typed tail, a prefix) when nobody touched the keyboard or mouse since
+// our first write, so no person can have typed it. Anything else is left alone.
+var idleNow = function () { return personIdleSeconds(); };   // replaced in selftest
+function noPersonSince(t0) {
+  if (!t0) return false;
+  var s = idleNow();
+  return typeof s === 'number' && isFinite(s) && s * 1000 >= Date.now() - t0;
+}
+function ownPieces(ctx, cur) {
+  if (typeof cur !== 'string' || cur === '') return false;
+  if (ctx.put && ctx.put.indexOf(cur) >= 0) return true;
+  return ctx.request.indexOf(cur) >= 0 && noPersonSince(ctx.wroteAt);
+}
+
+// A stop before the send. Before our first write (ctx.wrote false) nothing is ever cleared. After
+// it, what is provably ours (ownPieces) is cleared; if it cannot be cleared, that exact text is
+// recorded so the next task clears it. Anything else is left alone, with no record and no retry.
+function stopBeforeReturn(ctx, reason, detail, extra) {
+  var c, foreign = false;
   if (!ctx.composer || !ctx.wrote) c = { ok: true, how: 'nothing_written' };
-  else if (mode === 'none') c = { ok: false, how: 'changed_left_alone' };
-  else c = safe(function () { return clearOwn(ctx.se, ctx.pid, ctx.composer, ctx.request, mode === 'exact' ? ctx.put : null); }, { ok: false, how: 'error' });
+  else {
+    var cur = valueOf(ctx.composer);
+    if (cur === '') c = { ok: true, how: 'already_empty', units: 0 };
+    else if (!ownPieces(ctx, cur)) { foreign = true; c = { ok: false, how: 'not_own_left_alone', units: cur === null ? null : cur.length }; }
+    else c = safe(function () { return clearOwn(ctx.se, ctx.pid, ctx.composer, ctx.request, [cur]); }, { ok: false, how: 'error' });
+  }
   var left = !c.ok;
-  if (left && mode !== 'none' && c.residue && ctx.ownPath) writePrivate(ctx.ownPath, c.residue);
+  if (left && !foreign && c.residue && ctx.ownPath) writePrivate(ctx.ownPath, c.residue);
   var o = { ok: false, reason: reason, detail: detail, text_left: left, cleared_own: { ok: c.ok, how: c.how, units: c.units } };
   if (extra) for (var k in extra) o[k] = extra[k];
-  return { done: mode === 'none', retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
+  return { done: foreign, retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
 }
 
 function outOfTime(ctx, base) { return stopBeforeReturn(ctx, 'out_of_time', 'the time for this message ran out before sending; nothing was sent', base); }
@@ -793,15 +810,18 @@ function tryOnce(request, ownPath) {
   // Read again right before putting text in: the box must still be empty.
   if (boxState(composer).state !== 'empty') return { done: false, retry: true, out: parsed(refuse('box_unclear', 'the input box was no longer empty just before the task went in; nothing was put in', false)) };
   ctx.wrote = true;
+  ctx.wroteAt = Date.now();
   ctx.put = [request];
-  var sv = setValue(composer, request);
+  // After a try in which the app dropped a set value once keys came in, only type key by key.
+  var sv = TYPED_ONLY ? { ok: false, skipped: 'typed_only' } : setValue(composer, request);
   var method = null, send = null;
-  if (sv.ok) {
+  if (TYPED_ONLY) { ctx.put = []; method = 'typed'; }
+  else if (sv.ok) {
     send = sendButtonBetween(before, buttons(composer));
     method = send ? 'value+button' : 'value+keys';
   } else {
     var nowV = valueOf(composer);
-    if (nowV !== '' && nowV !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value left other text in the box; left alone', base, 'none');
+    if (nowV !== '' && nowV !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value left other text in the box', base);
     var cv = clearOwn(se, pid, composer, request, [request]);
     if (!cv.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value could not be taken back', base);
     method = 'typed';
@@ -814,7 +834,7 @@ function tryOnce(request, ownPath) {
   if (method === 'value+button') {
     var idle = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
     if (!idle.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before sending (last state: ' + idle.last + ')', base);
-    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task; not sent, left alone', base, 'none');
+    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task; not sent', base);
     if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
     SENT = true;
     var perr = press(send.ref);
@@ -830,7 +850,7 @@ function tryOnce(request, ownPath) {
     var cut = request.length - 1;
     if (cut > 0 && request.charCodeAt(cut) >= 0xDC00 && request.charCodeAt(cut) <= 0xDFFF) cut--;
     tail = request.substring(cut);
-    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed after the task went in; left alone', base, 'none');
+    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed after the task went in', base);
     ctx.put = [request, request.substring(0, cut)];
     var sv2 = setValue(composer, request.substring(0, cut));
     if (!sv2.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box did not take the shortened value', base);
@@ -842,7 +862,7 @@ function tryOnce(request, ownPath) {
   if (!focus.ok) return stopBeforeReturn(ctx, 'focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), base);
   frontBefore = frontApp(se); seen = [frontBefore];
   var expectNow = method === 'typed' ? '' : request.substring(0, request.length - tail.length);
-  if (valueOf(composer) !== expectNow) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed before typing; left alone', base, 'none');
+  if (valueOf(composer) !== expectNow) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed before typing', base);
   var bad = typeText(se, pid, composer, method === 'typed' ? request : tail, frontBefore, seen);
   base.front_seen = seen;
   if (bad) {
@@ -851,10 +871,18 @@ function tryOnce(request, ownPath) {
     return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base);
   }
   delay(0.2);
-  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed, left alone', base, 'none');
+  if (valueOf(composer) !== request) {
+    // Measured live: after the shortened value went in and the last character was typed, the box
+    // held only that character. The app dropped the set value, so the next try types key by key.
+    if (method === 'value+keys') {
+      var nowT = valueOf(composer);
+      if (typeof nowT === 'string' && nowT.indexOf(request.substring(0, request.length - tail.length)) !== 0) { TYPED_ONLY = true; base.set_value_lost = true; }
+    }
+    return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed', base);
+  }
   var idle2 = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
   if (!idle2.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before Return (last state: ' + idle2.last + '); Return not pressed', base);
-  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed, left alone', base, 'none');
+  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed', base);
   var last = stillSafe(se, composer, frontBefore, seen);
   if (last) return stopBeforeReturn(ctx, last, 'Return not pressed', base);
   if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
@@ -933,13 +961,14 @@ function selftest() {
   var f1 = fakeBox('Answer');
   stopBeforeReturn({ request: req, ownPath: null, composer: f1.el, wrote: false, put: [req] }, 'out_of_time', 'x', null);
   eq('no write before first write', [f1.v, f1.writes], ['Answer', 0]);
-  // After our write, a matching PREFIX (not exactly what we set) is not ours in exact mode.
+  // After our write, a matching PREFIX (not exactly what we set) is not ours while a person may have typed.
+  idleNow = function () { return 0; };
   var f2 = fakeBox('Answer');
-  stopBeforeReturn({ request: req, ownPath: null, composer: f2.el, wrote: true, put: [req] }, 'became_busy', 'x', null);
+  stopBeforeReturn({ request: req, ownPath: null, composer: f2.el, wrote: true, wroteAt: Date.now() - 5000, put: [req] }, 'became_busy', 'x', null);
   eq('prefix is not exact', [f2.v, f2.writes], ['Answer', 0]);
   // A changed box is left alone.
   var f3 = fakeBox(req + ' and more');
-  var r3 = stopBeforeReturn({ request: req, ownPath: null, composer: f3.el, wrote: true, put: [req] }, 'value_mismatch', 'x', null, 'none');
+  var r3 = stopBeforeReturn({ request: req, ownPath: null, composer: f3.el, wrote: true, put: [req] }, 'value_mismatch', 'x', null);
   eq('changed left alone', [f3.writes, r3.done, r3.retry], [0, true, false]);
   // Exactly what we set is cleared, and the try may be repeated.
   var f4 = fakeBox(req);
@@ -963,6 +992,27 @@ function selftest() {
   var d7 = deleteWithoutModifier(null, 0, f7.el, null, [], 'exact', 'Answer');
   eq('changed before first key', [d7.reason, d7.iterations, f7.writes, f7.v], ['changed', 0, 0, 'Ans']);
   eq('no residue from it', verifiedResidue(false, d7, 'Ans', 'Answer'), null);
+  // Nobody touched keyboard or mouse since our first write: a part of the task (here the typed tail
+  // alone, as measured live) is ours and is cleared, and the try may be repeated.
+  idleNow = function () { return 999; };
+  var f8 = fakeBox('ok');
+  var r8 = stopBeforeReturn({ request: req, ownPath: null, composer: f8.el, wrote: true, wroteAt: Date.now() - 3000, put: [req, req.substring(0, req.length - 1)] }, 'value_mismatch', 'x', null);
+  eq('own tail cleared when nobody typed', [f8.v, r8.done, r8.retry], ['', false, true]);
+  // Same, but text that is not part of the task: left alone even when nobody typed.
+  var f9 = fakeBox('hello');
+  var r9 = stopBeforeReturn({ request: req, ownPath: null, composer: f9.el, wrote: true, wroteAt: Date.now() - 3000, put: [req] }, 'value_mismatch', 'x', null);
+  eq('foreign text left alone', [f9.v, f9.writes, r9.done, r9.retry], ['hello', 0, true, false]);
+  // Somebody used the keyboard or mouse after our write: a part of the task is left alone.
+  idleNow = function () { return 1; };
+  var f10 = fakeBox('ok');
+  stopBeforeReturn({ request: req, ownPath: null, composer: f10.el, wrote: true, wroteAt: Date.now() - 3000, put: [req] }, 'value_mismatch', 'x', null);
+  eq('person active, piece left alone', [f10.v, f10.writes], ['ok', 0]);
+  // The idle clock cannot be read: not provable, left alone.
+  idleNow = function () { return null; };
+  var f11 = fakeBox('ok');
+  stopBeforeReturn({ request: req, ownPath: null, composer: f11.el, wrote: true, wroteAt: Date.now() - 3000, put: [req] }, 'value_mismatch', 'x', null);
+  eq('no clock, piece left alone', [f11.v, f11.writes], ['ok', 0]);
+  idleNow = function () { return personIdleSeconds(); };
   // A blank box that became a draft is judged on the value now.
   eq('stale blank now a draft', isRecordedRest(' hi', null) || isBlankOnly(' hi'), false);
   return emit({ ok: fails.length === 0, fails: fails });
@@ -1109,7 +1159,18 @@ function listElements() {
   return emit(out);
 }
 
+// Any error not caught further down still answers with JSON, so the adapter can say what happened
+// (most often macOS Accessibility not allowed for the process that runs it). After a send was
+// attempted it can only be uncertain.
 function run(argv) {
+  try { return runMode(argv); } catch (e) {
+    var k = classifyError(e);
+    if (SENT) return emit({ ok: false, state: 'uncertain', reason: 'uncertain', detail: k.detail, text_left: false });
+    return refuse(k.reason, k.detail);
+  }
+}
+
+function runMode(argv) {
   var mode = argv[0] || '';
   if (mode === 'probe') return probe();
   if (mode === 'list') return listElements();

@@ -169,7 +169,7 @@ refusal_text() {   # <reason> <detail>
   case "$1" in
     closed) printf '%s' "Skydive is not open. Open it, then send the task again." ;;
     twice) printf '%s' "Skydive is running more than once. Quit the extra one, then send the task again." ;;
-    accessibility_denied) printf '%s' "macOS Accessibility is not allowed for the app that runs this adapter (see SETUP.md)." ;;
+    accessibility_denied) printf '%s' "macOS Accessibility is not allowed for the app this message was sent from (the adapter runs inside the sender's process); nothing was touched. Send it from an app that has the permission (see SETUP.md)." ;;
     automation_denied) printf '%s' "macOS Automation (control of System Events) is not allowed for the app that runs this adapter (see SETUP.md)." ;;
     busy) printf '%s' "Skydive is working on something. Send the task again when it is done." ;;
     draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone. Send 'clear' to clear it (its text is saved to a file first)." ;;
@@ -301,12 +301,13 @@ printf '%s' "$r_request" > "$req_file" ||
 reserve=$(( $(remaining) / 3 )); [ "$reserve" -le 10 ] || reserve=10
 lim=$(( $(remaining) - reserve )); [ "$lim" -le 85 ] || lim=85
 _sd_run_limited "$lim" "$out" "$req_file" "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" submit "$state_dir/own_rest" "$(( lim > 7 ? lim - 5 : 1 ))"
-j="$(jq -j '((.ok | tostring) // "") + "\u001f" + (.state // "") + "\u001f" + (.reason // "") + "\u001f" + (.detail // "") + "\u001f" + ((.text_left // false) | tostring) + "\u001f" + ((.tries // []) | length | tostring)' "$out" 2>/dev/null)" || j=""
+j="$(jq -j '((.ok | tostring) // "") + "\u001f" + (.state // "") + "\u001f" + (.reason // "") + "\u001f" + (.detail // "") + "\u001f" + ((.text_left // false) | tostring) + "\u001f" + ((.tries // []) | length | tostring) + "\u001f" + (.method // "")' "$out" 2>/dev/null)" || j=""
 s_ok="${j%%"$US"*}"; j="${j#*"$US"}"
 s_state="${j%%"$US"*}"; j="${j#*"$US"}"
 s_reason="${j%%"$US"*}"; j="${j#*"$US"}"
 s_detail="${j%%"$US"*}"; j="${j#*"$US"}"
-s_left="${j%%"$US"*}"; s_tries="${j#*"$US"}"
+s_left="${j%%"$US"*}"; j="${j#*"$US"}"
+s_tries="${j%%"$US"*}"; s_method="${j#*"$US"}"
 
 if [ "$s_ok" = true ] && [ "$s_state" = submitted ]; then
   r_state=submitted
@@ -322,6 +323,7 @@ if [ "$s_ok" = false ] && [ -n "$s_reason" ] && [ "$s_reason" != return_not_take
   # Refused by the UI step: Return was not pressed, nothing was submitted.
   txt="$(refusal_text "$s_reason" "$s_detail")"
   case "$s_tries" in ''|0|1) ;; *) txt="$txt (Tried $s_tries times.)" ;; esac
+  case "$s_method" in value+button|value+keys|typed) txt="$txt (Last way tried: $s_method.)" ;; esac
   if [ "$s_left" = true ]; then
     txt="$txt Return was not pressed, but the task text may still be in Skydive's input box. The next task clears it by itself if it is still exactly that text; 'clear' clears it now."
   fi
