@@ -498,13 +498,20 @@ function clearOwn(se, pid, composer, request, exactList) {
   // The set did not take: go on with keys only if the box still holds exactly what was judged ours.
   if (cur !== judged) return { ok: false, how: 'changed', units: units };
   var fz = takeFocus(composer);
-  if (!fz.ok) return { ok: false, how: 'no_focus', units: units, residue: cur };
+  if (!fz.ok) { var nf = valueOf(composer); return { ok: false, how: 'no_focus', units: units, residue: nf === judged ? nf : null }; }
   var f0 = frontApp(se), seen0 = [f0];
   var del = deleteWithoutModifier(se, pid, composer, f0, seen0, 'exact', cur);
   var after = valueOf(composer);
   var ok = del.ok && boxState(composer).state === 'empty';
-  // residue: what is left, when it is still provably ours (a prefix of the request); else none.
-  return { ok: ok, how: 'keys', units: units, delete: del, residue: (!ok && isOwn(after, request)) ? after : null };
+  // residue: recorded only when clearing stopped for a reason other than a change, and what is left is
+  // exactly the last verified remainder of the judged value. Never on 'changed'.
+  var verified = verifiedResidue(ok, del, after, judged);
+  return { ok: ok, how: 'keys', units: units, delete: del, residue: verified };
+}
+
+function verifiedResidue(ok, del, after, judged) {
+  if (ok || !del || del.reason === 'changed' || typeof del.remaining !== 'number') return null;
+  return (typeof after === 'string' && after.length > 0 && after === judged.substring(0, del.remaining)) ? after : null;
 }
 
 // ---- the own-rest record ---------------------------------------------------------
@@ -660,16 +667,19 @@ function prepare(wantEmpty) {
   }
   return { se: se, proc: proc, pid: pid, composer: composer, box: box, focus_before: focusBefore, cleared_blank: cleared };
 }
+var TYPED_UNITS = 0;   // UTF-16 units posted by the last typeText call
 
 // Type `text` as Unicode key events. Returns null when done, or a refusal
 // reason ('front_changed' / 'focus_lost') when it stopped before a chunk.
 function typeText(se, pid, composer, text, frontBefore, seen) {
+  TYPED_UNITS = 0;
   var parts = chunks(text);
   for (var i = 0; i < parts.length; i++) {
     if (DEADLINE && Date.now() > DEADLINE - SEND_RESERVE_S * 1000) return 'out_of_time';
     var bad = stillSafe(se, composer, frontBefore, seen);
     if (bad) return bad;
     postUnicode(pid, parts[i]);
+    TYPED_UNITS += parts[i].length;
     delay(CHUNK_PAUSE);
   }
   return null;
@@ -831,7 +841,11 @@ function tryOnce(request, ownPath) {
   if (valueOf(composer) !== expectNow) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed before typing; left alone', base, 'none');
   var bad = typeText(se, pid, composer, method === 'typed' ? request : tail, frontBefore, seen);
   base.front_seen = seen;
-  if (bad) return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base, method === 'typed' ? 'prefix' : 'exact');
+  if (bad) {
+    // Typed key by key: only the units actually posted are ours; none posted = nothing to clear.
+    if (method === 'typed') ctx.put = TYPED_UNITS > 0 ? [request.substring(0, TYPED_UNITS)] : [];
+    return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base);
+  }
   delay(0.2);
   if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed, left alone', base, 'none');
   var idle2 = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
@@ -927,6 +941,19 @@ function selftest() {
   var f4 = fakeBox(req);
   var r4 = stopBeforeReturn({ request: req, ownPath: null, composer: f4.el, wrote: true, put: [req] }, 'became_busy', 'x', null);
   eq('own cleared', [f4.v, r4.retry], ['', true]);
+  // Typed key by key, nothing posted yet, a person's matching prefix in the box: not touched.
+  var f5 = fakeBox('Answer');
+  stopBeforeReturn({ request: req, ownPath: null, composer: f5.el, wrote: true, put: [] }, 'focus_lost', 'x', null);
+  eq('zero posted, nothing cleared', [f5.v, f5.writes], ['Answer', 0]);
+  // Typed part way: a different (human) prefix is not the posted text.
+  var f6 = fakeBox('Ans');
+  stopBeforeReturn({ request: req, ownPath: null, composer: f6.el, wrote: true, put: [req.substring(0, 6)] }, 'focus_lost', 'x', null);
+  eq('other prefix not cleared', [f6.v, f6.writes], ['Ans', 0]);
+  // The residue record: never after a change, only the last verified remainder.
+  eq('residue never on changed', verifiedResidue(false, { reason: 'changed', remaining: 3 }, 'Ans', 'Answer'), null);
+  eq('residue exact remainder', verifiedResidue(false, { reason: 'focus_lost', remaining: 3 }, 'Ans', 'Answer'), 'Ans');
+  eq('residue other text', verifiedResidue(false, { reason: 'focus_lost', remaining: 3 }, 'Abc', 'Answer'), null);
+  eq('no residue when cleared', verifiedResidue(true, { reason: null, remaining: 0 }, '', 'Answer'), null);
   // A blank box that became a draft is judged on the value now.
   eq('stale blank now a draft', isRecordedRest(' hi', null) || isBlankOnly(' hi'), false);
   return emit({ ok: fails.length === 0, fails: fails });
