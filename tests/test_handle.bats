@@ -549,15 +549,11 @@ kill_hanging() {
   has "the app this message was sent from"
 }
 
-@test "skydive submit.js: an uncaught error still answers with JSON (here: no Accessibility in this shell)" {
+@test "skydive submit.js: an uncaught error still answers with JSON (a test mode that throws before any UI call)" {
   [ "$(uname -s)" = Darwin ] || skip "osascript is macOS only"
-  # Only where this process has no Accessibility: the error then comes before any action.
-  run /usr/bin/osascript -l JavaScript -e 'Application("System Events").processes[0].uiElements.length'
-  case "$output" in *-25211*) ;; *) skip "not provably without Accessibility; the real script could act on Skydive" ;; esac
-  run /usr/bin/osascript -l JavaScript "$BATS_TEST_DIRNAME/../ext-tools/skydive/submit.js" clear-box "$T/never-written.txt"
+  run /usr/bin/osascript -l JavaScript "$BATS_TEST_DIRNAME/../ext-tools/skydive/submit.js" throw-test
   [ "$status" -eq 0 ]
   has '"reason":"accessibility_denied"'
-  [ ! -e "$T/never-written.txt" ]
 }
 
 @test "skydive submit.js: the decisions that need no Skydive (send button, press outcome, own text, record match, retry list)" {
