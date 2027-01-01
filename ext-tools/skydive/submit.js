@@ -373,6 +373,10 @@ function settledCount(composer, prev) {
 function deleteWithoutModifier(se, pid, composer, frontBefore, seen, mode, expected) {
   var n = attr(composer, 'AXNumberOfCharacters');
   if (typeof n !== 'number') return { ok: false, reason: 'box_unclear', remaining: null, iterations: 0 };
+  // Exact mode starts only from the WHOLE expected value: the box must hold exactly it, at its full
+  // length, before any other check or key. It is shortened only by our own verified Deletes below.
+  if (mode === 'exact' && (valueOf(composer) !== expected || n !== expected.length))
+    return { ok: false, reason: 'changed', remaining: null, iterations: 0 };
   var iterations = 0, maxIterations = n + 10;
   while (n > 0 && iterations < maxIterations) {
     if (DEADLINE && Date.now() > DEADLINE + 4000) return { ok: false, reason: 'out_of_time', remaining: n, iterations: iterations };
@@ -954,6 +958,11 @@ function selftest() {
   eq('residue exact remainder', verifiedResidue(false, { reason: 'focus_lost', remaining: 3 }, 'Ans', 'Answer'), 'Ans');
   eq('residue other text', verifiedResidue(false, { reason: 'focus_lost', remaining: 3 }, 'Abc', 'Answer'), null);
   eq('no residue when cleared', verifiedResidue(true, { reason: null, remaining: 0 }, '', 'Answer'), null);
+  // The box changed from the judged value to a shorter prefix before the first Delete: no key, no record.
+  var f7 = fakeBox('Ans');
+  var d7 = deleteWithoutModifier(null, 0, f7.el, null, [], 'exact', 'Answer');
+  eq('changed before first key', [d7.reason, d7.iterations, f7.writes, f7.v], ['changed', 0, 0, 'Ans']);
+  eq('no residue from it', verifiedResidue(false, d7, 'Ans', 'Answer'), null);
   // A blank box that became a draft is judged on the value now.
   eq('stale blank now a draft', isRecordedRest(' hi', null) || isBlankOnly(' hi'), false);
   return emit({ ok: fails.length === 0, fails: fails });
