@@ -493,4 +493,51 @@ kill_hanging() {
   printf 'draft' > "$D/refuse_reason"
   ask alice "task three" m-draft
   has "A draft is sitting in Skydive's input box"
+  has "Send 'clear' to clear it"
+}
+
+@test "skydive handle: the UI step gets the own-rest file and a budget under the hard limit; retries are counted in the reply" {
+  WAIT_LIMIT=100 AGMSG_SKYDIVE_WAIT_LIMIT=100
+  export AGMSG_SKYDIVE_WAIT_LIMIT
+  ask alice "task" m-args
+  read -r own budget < "$D/last_submit_args"
+  [ "$own" = "$T/cfg/skydive-bot.skydive/own_rest" ]
+  [ "$budget" -ge 5 ] && [ "$budget" -le 80 ]
+  printf 'refused' > "$D/submit_mode"
+  printf 'focus_lost' > "$D/refuse_reason"
+  printf '[{"reason":"focus_lost"},{"reason":"focus_lost"},{"reason":"focus_lost"}]' > "$D/tries"
+  ask alice "task" m-tries
+  has "lost the keyboard focus"
+  has "(Tried 3 times.)"
+  [ "${output#*may still be in Skydive}" = "$output" ]
+  printf 'true' > "$D/text_left"
+  ask alice "task" m-left
+  has "The next task clears it by itself if it is still exactly that text"
+}
+
+@test "skydive handle: clear saves the text to a private file first and names it, never the text" {
+  printf 'saved' > "$D/clear_mode"
+  ask alice "clear" m-clear-1
+  has "cleared the input box (7 characters)"
+  save="$(cat "$D/last_save")"
+  case "$save" in "$T/cfg/skydive-bot.skydive/cleared/draft-"*.txt) ;; *) echo "bad path $save"; false ;; esac
+  has "$save"
+  [ "${output#*a draft}" = "$output" ]
+  [ "$(stat -f '%Lp' "${save%/*}")" = 700 ]
+  [ "$(stat -f '%Lp' "$save")" = 600 ]
+  [ "$(submits)" -eq 0 ]
+  printf 'empty' > "$D/clear_mode"
+  ask alice "clear" m-clear-2
+  has "already empty"
+  printf 'refused' > "$D/clear_mode"
+  ask alice "clear" m-clear-3
+  has "was not touched"
+  has "working on something"
+}
+
+@test "skydive handle: clear while a task is being handled does not touch the box" {
+  mkdir -p "$T/cfg/skydive-bot.skydive/lock"
+  ask alice "clear" m-clear-busy
+  has "busy. A task is being handled; the input box was not touched"
+  [ -z "$(grep 'clear-box' "$D/calls.log" 2>/dev/null)" ]
 }

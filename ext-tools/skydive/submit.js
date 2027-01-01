@@ -1,7 +1,8 @@
 // submit.js -- the one UI step of the skydive ext-tool, run as
 //   osascript -l JavaScript submit.js probe
 //   osascript -l JavaScript submit.js list
-//   osascript -l JavaScript submit.js submit              (request text on stdin)
+//   osascript -l JavaScript submit.js submit [own-rest-file [budget-s]]   (request text on stdin)
+//   osascript -l JavaScript submit.js clear-box <save-file>
 //   osascript -l JavaScript submit.js type-test [--newline|--shift-return]   (text on stdin)
 //   osascript -l JavaScript submit.js value-set | value-clear
 //
@@ -18,7 +19,11 @@
 //             description, title only for buttons, enabled, focused, action
 //             names, and for text areas only empty-or-not, the length and
 //             whether AXValue is settable). It never prints text content.
-// submit      the full check chain, then: remember the frontmost app; set
+// submit      see "submit: put the task in" below: value set + send button first (no
+//             keyboard focus), then value + two keys after a quiet moment, then typing;
+//             own text cleared and retried within the budget. The older description
+//             that follows is the typing way, still used as the last one:
+//             the full check chain, then: remember the frontmost app; set
 //             AXFocused on the composer and wait up to 0.5 s until it reads
 //             true (else refuse); type the request as Unicode key events (16
 //             UTF-16 units per event, 25 ms apart) to Skydive's pid, checking
@@ -48,7 +53,8 @@
 // Refusal codes: closed, twice, accessibility_denied, automation_denied,
 // ui_error, busy, state_unknown, draft, no_composer, no_request,
 // multiline, box_unclear, focus_not_taken, front_changed, focus_lost, value_mismatch, became_busy,
-// return_not_taken. Other result: uncertain.
+// return_not_taken, person_busy (submit); not_saved, changed, not_cleared (clear-box).
+// Other result: uncertain.
 //
 // The 16-units-per-event chunking and the 25 ms pause follow the approach of
 // the MIT-licensed project Wangnov/skydive-cli (skydive.swift), whose notice:
@@ -426,6 +432,131 @@ function valueOf(composer) {
   return (v === null || v === undefined) ? null : String(v);
 }
 
+// ---- a person at the Mac -----------------------------------------------------
+// Seconds since the last input a PERSON made (keyboard, mouse, trackpad), read from the
+// system's HID input clock. Events this script posts with CGEventPostToPid do not go through
+// that clock, so they never count as a person.
+ObjC.bindFunction('CGEventSourceSecondsSinceLastEventType', ['double', ['int', 'unsigned int']]);
+var HID_SYSTEM_STATE = 1;
+var ANY_INPUT = 0xFFFFFFFF;
+var QUIET_S = 2;
+function personIdleSeconds() {
+  return safe(function () { return Number($.CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT)); }, null);
+}
+// Wait until nobody has touched keyboard or mouse for QUIET_S seconds, at most `maxS` seconds.
+function waitQuiet(maxS) {
+  var t0 = Date.now();
+  for (;;) {
+    var s = personIdleSeconds();
+    // The clock cannot be read: go on as before this check existed, and say so in the output.
+    if (typeof s !== 'number' || isNaN(s)) return { ok: true, idle_s: null, waited_s: (Date.now() - t0) / 1000 };
+    if (s >= QUIET_S) return { ok: true, idle_s: s, waited_s: (Date.now() - t0) / 1000 };
+    if ((Date.now() - t0) / 1000 >= maxS) return { ok: false, idle_s: s, waited_s: (Date.now() - t0) / 1000 };
+    delay(Math.max(0.1, Math.min(0.5, QUIET_S - s + 0.05)));
+  }
+}
+
+// ---- putting text in without the keyboard ---------------------------------------
+// Set the box's value through Accessibility. This needs no keyboard focus, so a person typing
+// elsewhere cannot break it. Success means the box reads back exactly `text`.
+function setValue(composer, text) {
+  var err = null;
+  try { composer.value = text; } catch (e) { err = String(e && e.message ? e.message : e); }
+  for (var i = 0; i < 5; i++) {
+    delay(0.1);
+    if (valueOf(composer) === text) return { ok: true };
+  }
+  var back = valueOf(composer);
+  return { ok: false, error: err, readback_units: back === null ? null : back.length };
+}
+
+// Is the box's current value our own text (the whole request or a part we put in from its start)?
+function isOwn(cur, request) {
+  return typeof cur === 'string' && cur.length > 0 && typeof request === 'string' && request.indexOf(cur) === 0;
+}
+
+// Clear our OWN text from the box: first by setting the value (no focus needed), then, only if
+// that did not take and the box still holds exactly our text, with Delete keys under the usual
+// focus checks. Anything that is not our own text is never touched. Lengths only, never text.
+function clearOwn(se, pid, composer, request) {
+  var cur = valueOf(composer);
+  if (cur === '') return { ok: true, how: 'already_empty', units: 0 };
+  if (!isOwn(cur, request)) return { ok: false, how: 'not_own', units: cur === null ? null : cur.length };
+  var units = cur.length;
+  var sv = setValue(composer, '');
+  if (sv.ok && boxState(composer).state === 'empty') return { ok: true, how: 'value', units: units };
+  cur = valueOf(composer);
+  if (cur === '') return { ok: true, how: 'value', units: units };
+  if (!isOwn(cur, request)) return { ok: false, how: 'changed', units: units };
+  var fz = takeFocus(composer);
+  if (!fz.ok) return { ok: false, how: 'no_focus', units: units };
+  var f0 = frontApp(se), seen0 = [f0];
+  var del = deleteWithoutModifier(se, pid, composer, f0, seen0, 'exact', cur);
+  return { ok: del.ok && boxState(composer).state === 'empty', how: 'keys', units: units, delete: del };
+}
+
+// ---- the own-rest record ---------------------------------------------------------
+// When a try ends with our text left in the box and it could not be cleared, the exact text is
+// kept in one file in the member's own state folder (0700; the file 0600), so the NEXT message
+// can recognise and clear it. Removed as soon as the box no longer holds a part of it.
+function readFile(path) {
+  if (!path) return null;
+  var s = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+  return (s && !s.isNil()) ? ObjC.unwrap(s) : null;
+}
+function writePrivate(path, text) {
+  if (!path) return false;
+  var ok = $(text).writeToFileAtomicallyEncodingError(path, true, $.NSUTF8StringEncoding, null);
+  if (!ok) return false;
+  $.NSFileManager.defaultManager.setAttributesOfItemAtPathError($({ NSFilePosixPermissions: 384 }), path, null);  // 0600
+  return readFile(path) === text;
+}
+function removeFile(path) {
+  if (path) $.NSFileManager.defaultManager.removeItemAtPathError(path, null);
+}
+
+// ---- submitting without the keyboard ---------------------------------------------
+// Every button in Skydive's windows, in walk order, with its enabled state and a short label.
+function buttons(proc) {
+  var out = [];
+  var wins = safe(function () { return proc.windows(); }, []);
+  for (var i = 0; i < wins.length; i++) {
+    walk(wins[i], 0, function (el) {
+      if (safe(function () { return el.role(); }, '') !== 'AXButton') return;
+      out.push({ ref: el,
+                 label: String(safe(function () { return el.description(); }, '') || safe(function () { return el.title(); }, '') || safe(function () { return el.help(); }, '') || ''),
+                 enabled: safe(function () { return el.enabled(); }, null) });
+    });
+  }
+  return out;
+}
+function labels(list) { return list.slice(0, 20).map(function (b) { return b.label + (b.enabled === true ? '' : ' (off)'); }); }
+
+// The send button is told by what it DOES, not by its words: it is the one button that was off
+// while the box was empty and came on once our text was in. That also proves Skydive itself took
+// the text (its own state changed), not only the box's display. Exactly one such button, or none.
+function sendButtonBetween(before, after) {
+  if (before.length !== after.length) return null;
+  var hit = null;
+  for (var i = 0; i < after.length; i++) {
+    if (before[i].label !== after[i].label) return null;
+    if (before[i].enabled === false && after[i].enabled === true) {
+      if (hit) return null;
+      hit = after[i];
+    }
+  }
+  return hit;
+}
+
+function press(el) {
+  try { el.actions.byName('AXPress').perform(); return null; } catch (e) { return String(e && e.message ? e.message : e); }
+}
+function confirmAction(el) {
+  var names = safe(function () { return el.actions().map(function (a) { return a.name(); }); }, []);
+  if (names.indexOf('AXConfirm') < 0) return 'no AXConfirm action';
+  try { el.actions.byName('AXConfirm').perform(); return null; } catch (e) { return String(e && e.message ? e.message : e); }
+}
+
 // Has Return taken? Looked for up to about 3 s, cheap reads first: the composer
 // reference found earlier, and only then the session state.
 function returnTaken(proc, composer) {
@@ -531,46 +662,143 @@ function waitIdleTwice(proc) {
   return { ok: false, last: last };
 }
 
-function submit() {
+// ---- submit: put the task in, send it, and try again by itself --------------------
+// One try (tryOnce) has three ways to get the task in, in this order:
+//   1. value+button: set the box's value through Accessibility and press the send button. No
+//      keyboard focus at all. The send button is the one that came on when the text went in
+//      (sendButtonBetween), which also shows Skydive itself took the text.
+//   2. value+keys: the value is set without the last character; then, once nobody has used
+//      keyboard or mouse for QUIET_S seconds, the box takes the focus for two keys only: that last
+//      character (so Skydive registers an edit) and Return.
+//   3. typed: the old way, key by key, also only after a quiet moment. Used only when the box
+//      does not take a set value.
+// A try that stops before Return clears its own text (clearOwn) and is tried again after a
+// growing pause and a quiet moment, while the time budget lasts. Nothing that is not our own
+// text is ever cleared here. Once Return or the button press has started, there is no retry:
+// the outcome is reported (submitted, return_not_taken, uncertain) and the adapter never
+// resubmits.
+var SENT = false;   // set the moment a send button press or Return is posted; never retried after
+var RETRYABLE = ['busy', 'state_unknown', 'no_composer', 'box_unclear', 'focus_not_taken', 'front_changed',
+                 'focus_lost', 'value_mismatch', 'became_busy', 'person_busy'];
+
+function parsed(s) { try { return JSON.parse(s); } catch (e) { return { ok: false, reason: 'ui_error', detail: String(s) }; } }
+
+// A stop before Return: clear our own text, then say whether it may be tried again.
+function stopBeforeReturn(ctx, reason, detail, extra) {
+  var c = ctx.composer ? safe(function () { return clearOwn(ctx.se, ctx.pid, ctx.composer, ctx.request); }, { ok: false, how: 'error' }) : { ok: true, how: 'not_started' };
+  var left = !c.ok;
+  if (left && ctx.ownPath) writePrivate(ctx.ownPath, ctx.request);
+  var o = { ok: false, reason: reason, detail: detail, text_left: left, cleared_own: c };
+  if (extra) for (var k in extra) o[k] = extra[k];
+  return { done: false, retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
+}
+
+function tryOnce(request, ownPath, quietMaxS) {
+  var ctx = { request: request, ownPath: ownPath, se: null, pid: null, composer: null };
+  var p = prepare(false);
+  if (p.refusal) {
+    var r = parsed(p.refusal);
+    return { done: false, retry: RETRYABLE.indexOf(r.reason) >= 0, out: r };
+  }
+  var se = p.se, proc = p.proc, pid = p.pid, composer = p.composer;
+  var box = p.box, clearedRest = null;
+  // Something is in the box before we start: our own text from an earlier message is cleared;
+  // anything else is a person's draft and is left alone.
+  if (box.state === 'text' || box.state === 'blank') {
+    var cur = valueOf(composer), own = readFile(ownPath);
+    if (box.state === 'text' && !(own && isOwn(cur, own)))
+      return { done: true, out: parsed(refuse('draft', 'the input box already holds text that this adapter did not put there; left alone', false, { box: box })) };
+    var c0 = clearOwn(se, pid, composer, box.state === 'blank' ? cur : own);
+    if (!c0.ok) return { done: false, retry: false, out: parsed(refuse('draft', 'the input box holds an earlier text of this adapter that could not be cleared (' + c0.how + ')', true, { box: box })) };
+    clearedRest = c0;
+  }
+  removeFile(ownPath);
+  ctx.se = se; ctx.pid = pid; ctx.composer = composer;
+  var frontBefore = frontApp(se), seen = [frontBefore];
+  var base = { front_before: frontBefore, cleared_rest: clearedRest };
+
+  var before = buttons(proc);
+  var sv = setValue(composer, request);
+  var method = null, send = null;
+  if (sv.ok) {
+    send = sendButtonBetween(before, buttons(proc));
+    method = send ? 'value+button' : 'value+keys';
+  } else {
+    var cv = clearOwn(se, pid, composer, request);
+    if (!cv.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value left other text in the box', base);
+    method = 'typed';
+  }
+  base.method = method;
+  base.set_value = sv;
+  base.composer_actions = safe(function () { return composer.actions().map(function (a) { return a.name(); }); }, null);
+  if (!send) base.buttons = labels(buttons(proc));
+
+  if (method === 'value+button') {
+    var idle = waitIdleTwice(proc);
+    if (!idle.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before sending (last state: ' + idle.last + ')', base);
+    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task; not sent', base);
+    SENT = true;
+    var perr = press(send.ref);
+    if (perr) return stopBeforeReturn(ctx, 'value_mismatch', 'the send button could not be pressed (' + perr + ')', base);
+    if (!returnTaken(proc, composer)) return { done: true, out: parsed(refuse('return_not_taken', 'the send button was pressed but the input box still holds the text', true, base)) };
+    base.ok = true; base.state = 'submitted'; base.send_button = send.label;
+    return { done: true, out: base };
+  }
+
+  // The keyboard ways: wait until nobody is using keyboard or mouse, then take the focus briefly.
+  var tail = '';
+  if (method === 'value+keys') {
+    var cut = request.length - 1;
+    if (cut > 0 && request.charCodeAt(cut) >= 0xDC00 && request.charCodeAt(cut) <= 0xDFFF) cut--;
+    tail = request.substring(cut);
+    var sv2 = setValue(composer, request.substring(0, cut));
+    if (!sv2.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box did not take the shortened value', base);
+  }
+  var q = waitQuiet(quietMaxS);
+  base.quiet = q;
+  if (!q.ok) return stopBeforeReturn(ctx, 'person_busy', 'somebody kept using the keyboard or mouse', base);
+  var focus = takeFocus(composer);
+  if (!focus.ok) return stopBeforeReturn(ctx, 'focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), base);
+  frontBefore = frontApp(se); seen = [frontBefore];
+  var bad = typeText(se, pid, composer, method === 'typed' ? request : tail, frontBefore, seen);
+  base.front_seen = seen;
+  if (bad) return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base);
+  delay(0.2);
+  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed', base);
+  var idle2 = waitIdleTwice(proc);
+  if (!idle2.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row within ' + IDLE_WAIT_S + ' s before Return (last state: ' + idle2.last + '); Return not pressed', base);
+  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed', base);
+  var last = stillSafe(se, composer, frontBefore, seen);
+  if (last) return stopBeforeReturn(ctx, last, 'Return not pressed', base);
+  SENT = true;
+  postKey(pid, 36, 0);
+  if (!returnTaken(proc, composer)) return { done: true, out: parsed(refuse('return_not_taken', 'Return was posted but the input box still holds the text', true, base)) };
+  base.ok = true; base.state = 'submitted'; base.front_after = frontApp(se);
+  return { done: true, out: base };
+}
+
+// submit [<own-rest file> [<budget seconds>]]: tries until one try is done or the budget is spent.
+function submit(ownPath, budgetS) {
   var request = readStdin();
   if (!request) return refuse('no_request', 'no request text on stdin');
   if (/[\r\n]/.test(request)) return refuse('multiline', 'a line break in the request would be typed as Return; nothing was typed');
-  var phase = 'pre';   // pre -> typing -> return
-  var p;
-  try {
-    p = prepare(true);
-    if (p.refusal) return p.refusal;
-    var se = p.se, proc = p.proc, pid = p.pid, composer = p.composer;
-    var frontBefore = frontApp(se);
-    var seen = [frontBefore];
-    var t0 = Date.now();
-    var focus = takeFocus(composer);
-    if (!focus.ok) return refuse('focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), false, { front_before: frontBefore });
-    phase = 'typing';
-    var bad = typeText(se, pid, composer, request, frontBefore, seen);
-    if (bad) return refuse(bad, 'stopped before sending the next key; no further key was sent', true, { front_before: frontBefore, front_seen: seen });
-    delay(0.2);
-    var back = valueOf(composer);
-    if (back === null || back !== request)
-      return refuse('value_mismatch', 'the input box does not hold exactly the request; Return not pressed', true, { front_before: frontBefore, front_seen: seen });
-    var idle = waitIdleTwice(proc);
-    if (!idle.ok)
-      return refuse('became_busy', 'Skydive did not read idle twice in a row within ' + IDLE_WAIT_S + ' s before Return (last state: ' + idle.last + '); Return not pressed', true, { front_before: frontBefore, front_seen: seen, last_state: idle.last });
-    // The wait may have taken seconds: the box is read again, and must still be exactly the request.
-    var back2 = valueOf(composer);
-    if (back2 === null || back2 !== request)
-      return refuse('value_mismatch', 'the input box no longer holds exactly the request after the idle wait; Return not pressed', true, { front_before: frontBefore, front_seen: seen });
-    var last = stillSafe(se, composer, frontBefore, seen);
-    if (last) return refuse(last, 'Return not pressed', true, { front_before: frontBefore, front_seen: seen });
-    phase = 'return';
-    postKey(pid, 36, 0);
-    if (!returnTaken(proc, composer))
-      return refuse('return_not_taken', 'Return was posted but the input box still holds the text', true, { front_before: frontBefore, front_seen: seen });
-    return emit({ ok: true, state: 'submitted', focus_before: p.focus_before, cleared_blank: p.cleared_blank, front_before: frontBefore, front_after: frontApp(se), front_seen: seen, ms: Date.now() - t0 });
-  } catch (e) {
-    var k = classifyError(e);
-    if (phase === 'return') return emit({ ok: null, state: 'uncertain', detail: k.reason + ': ' + k.detail });
-    return refuse(k.reason, k.detail, phase === 'typing');
+  var budget = (budgetS > 0) ? budgetS : 40;
+  var t0 = Date.now(), tries = [], pause = 2;
+  var left = function () { return budget - (Date.now() - t0) / 1000; };
+  for (var attempt = 1; ; attempt++) {
+    var r;
+    try {
+      r = tryOnce(request, ownPath || null, Math.max(1, Math.min(15, left() - 12)));
+    } catch (e) {
+      // Once the press or Return has been posted, an error can no longer mean "not sent".
+      var k = classifyError(e);
+      r = SENT ? { done: true, out: { ok: null, state: 'uncertain', detail: k.reason + ': ' + k.detail } }
+               : { done: true, out: { ok: false, reason: k.reason, detail: k.detail, text_left: true } };
+    }
+    tries.push({ reason: r.out.reason || r.out.state, method: r.out.method || null });
+    if (r.done || !r.retry || left() < pause + 15) { r.out.tries = tries; r.out.ms = Date.now() - t0; return emit(r.out); }
+    delay(pause);
+    pause = Math.min(pause * 2, 16);
   }
 }
 
@@ -628,6 +856,32 @@ function clearExact() {
   if (bad) return refuse(bad, 'no key sent', true, { front_seen: seen });
   var del = deleteWithoutModifier(p.se, p.pid, p.composer, frontBefore, seen, 'exact', expected);
   return emit({ ok: true, cleared: boxState(p.composer).state === 'empty', delete: del, front_seen: seen });
+}
+
+// clear-box <save-file>: the explicit "clear". Whatever is in the box is first written to
+// <save-file> (0600, inside the member's 0700 state folder) and read back; only then is the box
+// cleared, by value first, then by Delete keys if the value did not take. The output gives
+// lengths and the file, never the text.
+function clearBox(savePath) {
+  var p = prepare(false);
+  if (p.refusal) return p.refusal;
+  var cur = valueOf(p.composer);
+  if (cur === null) return refuse('box_unclear', 'the input box could not be read');
+  if (p.box.state === 'empty' || cur === '') return emit({ ok: true, cleared_units: 0, saved: null });
+  if (!writePrivate(savePath, cur)) return refuse('not_saved', 'the text could not be saved first, so the box was left alone');
+  var sv = setValue(p.composer, '');
+  var how = 'value';
+  if (!(sv.ok && boxState(p.composer).state === 'empty')) {
+    var now = valueOf(p.composer);
+    if (now !== cur) return refuse('changed', 'the box changed while clearing; left as it is', false, { saved: savePath });
+    var fz = takeFocus(p.composer);
+    if (!fz.ok) return refuse('focus_not_taken', 'the box would not take the focus for clearing', false, { saved: savePath });
+    var f0 = frontApp(p.se), seen0 = [f0];
+    var del = deleteWithoutModifier(p.se, p.pid, p.composer, f0, seen0, 'exact', cur);
+    how = 'keys';
+    if (!del.ok) return refuse('not_cleared', 'clearing stopped (' + del.reason + ')', false, { saved: savePath, remaining: del.remaining });
+  }
+  return emit({ ok: boxState(p.composer).state === 'empty', cleared_units: cur.length, how: how, saved: savePath });
 }
 
 function valueSet() {
@@ -691,10 +945,11 @@ function run(argv) {
   var mode = argv[0] || '';
   if (mode === 'probe') return probe();
   if (mode === 'list') return listElements();
-  if (mode === 'submit') return submit();
+  if (mode === 'submit') return submit(argv[1] || null, Number(argv[2] || 0));
+  if (mode === 'clear-box') return clearBox(argv[1] || null);
   if (mode === 'type-test') return typeTest(argv[1] || '--newline');
   if (mode === 'clear-exact') return clearExact();
   if (mode === 'value-set') return valueSet();
   if (mode === 'value-clear') return valueClear();
-  return emit({ ok: false, reason: 'usage', detail: 'probe | list | submit | type-test [--newline|--shift-return] | clear-exact | value-set | value-clear' });
+  return emit({ ok: false, reason: 'usage', detail: 'probe | list | submit [own-rest-file [budget-s]] | clear-box <save-file> | type-test [--newline|--shift-return] | clear-exact | value-set | value-clear' });
 }

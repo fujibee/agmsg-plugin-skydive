@@ -51,8 +51,8 @@ Skydive's own prompts.
 | `skydive: no answer yet. Ticket ID` | No answer file inside the adapter's wait limit. Send the body `result ID` later to fetch it. If Skydive asks something, the person answers it on the Mac. |
 | `skydive: Skydive began an answer but has not finished it` | The `.part` file is there, not yet renamed. Send `result ID` later. |
 | `skydive: not known whether it reached Skydive` | The UI step did not answer cleanly and no answer has come back. Never sent again; a late answer is still picked up with `result ID`. |
-| `skydive: not submitted.` | Nothing was sent to Skydive (it is closed, busy, has a draft in its input box, a permission is missing, ...); the reason follows. If the text says it may still be in Skydive's input box, a person must clear it, because it blocks the next task. |
-| `skydive: may not have been submitted` | Return was posted but the input box still held the text. The text may be left there; a person must clear it. Not resubmitted. |
+| `skydive: not submitted.` | Nothing was sent to Skydive (it is closed, busy, has a draft in its input box, a permission is missing, ...); the reason follows. Before this answer the adapter already tried again by itself for up to about a minute, clearing its own text and waiting for a moment when nobody used the keyboard or mouse. If the text says it may still be in Skydive's input box, the next task clears it by itself, or send `clear`. |
+| `skydive: may not have been submitted` | Return was posted but the input box still held the text. The text may be left there; send `clear` after checking Skydive. Not resubmitted. |
 | `skydive: unknown (ticket ID)` | The answer file could not be read safely (for example it is a link). It is never sent again; check Skydive. |
 | `skydive: refused` | The task is not one line of acceptable text. |
 
@@ -79,3 +79,14 @@ your own messages, so `pending` is not a task. Closed rows are deleted after
 ```
 result SD123456
 ```
+
+## Clear the input box
+
+```
+clear
+```
+
+Clears whatever is in Skydive's input box, at once. The text is first saved to
+a file only this user can read, and the reply names that file and the length,
+never the text. Send it when a reply says a draft is in the input box. Text
+the adapter itself left there is cleared by the next task on its own.

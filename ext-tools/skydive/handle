@@ -172,7 +172,8 @@ refusal_text() {   # <reason> <detail>
     accessibility_denied) printf '%s' "macOS Accessibility is not allowed for the app that runs this adapter (see SETUP.md)." ;;
     automation_denied) printf '%s' "macOS Automation (control of System Events) is not allowed for the app that runs this adapter (see SETUP.md)." ;;
     busy) printf '%s' "Skydive is working on something. Send the task again when it is done." ;;
-    draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone." ;;
+    draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone. Send 'clear' to clear it (its text is saved to a file first)." ;;
+    person_busy) printf '%s' "Somebody kept using the keyboard or mouse on the Mac, so the task was not put in; nothing is left in the input box." ;;
     no_composer)
       printf '%s' "Skydive's input box was not found, so nothing was typed."
       case "$2" in *"seen: "*) printf ' %s' "What was seen: $(_sd_one_line "${2#*seen: }")." ;; esac
@@ -201,6 +202,26 @@ case "$body" in
     [ -n "$NOTE" ] || say "skydive: no open messages from you."
     say "skydive: open messages from you:
 $NOTE" ;;
+  clear)
+    # The explicit clear: whatever is in Skydive's input box is saved to a file only this user can
+    # read, then cleared. The reply names the file and the length, never the text. Takes the same
+    # lock as a submit, so it never runs in the middle of one.
+    NOTE_ON=0
+    mkdir "$state_dir/lock" 2>/dev/null || say "skydive: busy. A task is being handled; the input box was not touched. Send 'clear' again in a minute."
+    lock_held=1
+    printf '%s\n' "$$" > "$state_dir/lock/pid"
+    cleared_dir="$state_dir/cleared"
+    _why="$(_sd_own_dir "$cleared_dir")" || say "skydive: the input box was not touched. $_why"
+    save="$cleared_dir/draft-$(date -u +%Y%m%dT%H%M%SZ)-$$.txt"
+    _sd_run_limited 30 "$out" - "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" clear-box "$save"
+    c="$(jq -j '((.ok | tostring) // "") + "\u001f" + ((.cleared_units // "") | tostring) + "\u001f" + (.reason // "") + "\u001f" + (.detail // "")' "$out" 2>/dev/null)" || c=""
+    c_ok="${c%%"$US"*}"; c="${c#*"$US"}"
+    c_n="${c%%"$US"*}"; c="${c#*"$US"}"
+    c_reason="${c%%"$US"*}"; c_detail="${c#*"$US"}"
+    if [ "$c_ok" = true ] && [ "$c_n" = 0 ]; then say "skydive: the input box was already empty; nothing was cleared."; fi
+    if [ "$c_ok" = true ]; then say "skydive: cleared the input box ($c_n characters). The text was saved first to $save (readable only by this user)."; fi
+    [ -f "$save" ] && say "skydive: the input box may not be fully cleared ($(refusal_text "$c_reason" "$c_detail")). Its text was saved first to $save."
+    say "skydive: the input box was not touched. $(refusal_text "${c_reason:-ui_error}" "${c_detail:-no answer from the UI step}")" ;;
   result\ SD[0-9][0-9][0-9][0-9][0-9][0-9])
     t="${body#result }"
     f="$(list_rows -x -F "id=$t" | head -1)"
@@ -271,13 +292,16 @@ _sd_row_is "$row_file" submitting "$want_id" "$want_tag" "$want_from" "$want_req
   say "skydive: not submitted. The adapter could not read back its record of the task, so nothing was sent to Skydive."
 printf '%s' "$r_request" > "$req_file" ||
   { close_row refused "the request could not be written for the UI step"; say "skydive: not submitted. The request could not be prepared, so nothing was sent to Skydive."; }
-lim=$(( $(remaining) < 45 ? $(remaining) : 45 ))
-_sd_run_limited "$lim" "$out" "$req_file" "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" submit
-j="$(jq -j '((.ok | tostring) // "") + "\u001f" + (.state // "") + "\u001f" + (.reason // "") + "\u001f" + (.detail // "") + "\u001f" + ((.text_left // false) | tostring)' "$out" 2>/dev/null)" || j=""
+# The UI step tries again by itself (clearing its own text, waiting for a quiet moment) within its
+# budget; the hard limit stays a few seconds above that budget.
+lim=$(( $(remaining) - 10 )); [ "$lim" -le 85 ] || lim=85; [ "$lim" -ge 10 ] || lim=10
+_sd_run_limited "$lim" "$out" "$req_file" "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" submit "$state_dir/own_rest" "$((lim - 5))"
+j="$(jq -j '((.ok | tostring) // "") + "\u001f" + (.state // "") + "\u001f" + (.reason // "") + "\u001f" + (.detail // "") + "\u001f" + ((.text_left // false) | tostring) + "\u001f" + ((.tries // []) | length | tostring)' "$out" 2>/dev/null)" || j=""
 s_ok="${j%%"$US"*}"; j="${j#*"$US"}"
 s_state="${j%%"$US"*}"; j="${j#*"$US"}"
 s_reason="${j%%"$US"*}"; j="${j#*"$US"}"
-s_detail="${j%%"$US"*}"; s_left="${j#*"$US"}"
+s_detail="${j%%"$US"*}"; j="${j#*"$US"}"
+s_left="${j%%"$US"*}"; s_tries="${j#*"$US"}"
 
 if [ "$s_ok" = true ] && [ "$s_state" = submitted ]; then
   r_state=submitted
@@ -292,8 +316,9 @@ fi
 if [ "$s_ok" = false ] && [ -n "$s_reason" ] && [ "$s_reason" != return_not_taken ] && [ "$s_state" != uncertain ]; then
   # Refused by the UI step: Return was not pressed, nothing was submitted.
   txt="$(refusal_text "$s_reason" "$s_detail")"
+  case "$s_tries" in ''|0|1) ;; *) txt="$txt (Tried $s_tries times.)" ;; esac
   if [ "$s_left" = true ]; then
-    txt="$txt Return was not pressed, but the task text may still be in Skydive's input box; it blocks the next task until a person clears it."
+    txt="$txt Return was not pressed, but the task text may still be in Skydive's input box. The next task clears it by itself if it is still exactly that text; 'clear' clears it now."
   fi
   close_row refused "$txt"
   say "skydive: not submitted. $txt"
