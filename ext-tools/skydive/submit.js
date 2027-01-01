@@ -375,6 +375,7 @@ function deleteWithoutModifier(se, pid, composer, frontBefore, seen, mode, expec
   if (typeof n !== 'number') return { ok: false, reason: 'box_unclear', remaining: null, iterations: 0 };
   var iterations = 0, maxIterations = n + 10;
   while (n > 0 && iterations < maxIterations) {
+    if (DEADLINE && Date.now() > DEADLINE + 4000) return { ok: false, reason: 'out_of_time', remaining: n, iterations: iterations };
     var bad = stillSafe(se, composer, frontBefore, seen);
     if (bad) return { ok: false, reason: bad, remaining: n, iterations: iterations };
     // Before EVERY key (the first one too): the box must still hold exactly what we mean to delete.
@@ -481,18 +482,21 @@ function isOwn(cur, request) {
 // Clear our OWN text from the box: first by setting the value (no focus needed), then, only if
 // that did not take and the box still holds exactly our text, with Delete keys under the usual
 // focus checks. Anything that is not our own text is never touched. Lengths only, never text.
-function clearOwn(se, pid, composer, request) {
+// `exactList`, when given: only a value exactly in that list counts as ours (not any prefix).
+function clearOwn(se, pid, composer, request, exactList) {
   var cur = valueOf(composer);
   if (cur === '') return { ok: true, how: 'already_empty', units: 0 };
-  if (!isOwn(cur, request)) return { ok: false, how: 'not_own', units: cur === null ? null : cur.length };
-  var units = cur.length;
+  var mine = exactList ? exactList.indexOf(cur) >= 0 : isOwn(cur, request);
+  if (!mine) return { ok: false, how: 'not_own', units: cur === null ? null : cur.length };
+  var units = cur.length, judged = cur;
   // Read again right before overwriting: the value must still be exactly what was judged ours.
-  if (valueOf(composer) !== cur) return { ok: false, how: 'changed', units: units };
+  if (valueOf(composer) !== judged) return { ok: false, how: 'changed', units: units };
   var sv = setValue(composer, '');
   if (sv.ok && boxState(composer).state === 'empty') return { ok: true, how: 'value', units: units };
   cur = valueOf(composer);
   if (cur === '') return { ok: true, how: 'value', units: units };
-  if (!isOwn(cur, request)) return { ok: false, how: 'changed', units: units };
+  // The set did not take: go on with keys only if the box still holds exactly what was judged ours.
+  if (cur !== judged) return { ok: false, how: 'changed', units: units };
   var fz = takeFocus(composer);
   if (!fz.ok) return { ok: false, how: 'no_focus', units: units, residue: cur };
   var f0 = frontApp(se), seen0 = [f0];
@@ -662,6 +666,7 @@ function prepare(wantEmpty) {
 function typeText(se, pid, composer, text, frontBefore, seen) {
   var parts = chunks(text);
   for (var i = 0; i < parts.length; i++) {
+    if (DEADLINE && Date.now() > DEADLINE - SEND_RESERVE_S * 1000) return 'out_of_time';
     var bad = stillSafe(se, composer, frontBefore, seen);
     if (bad) return bad;
     postUnicode(pid, parts[i]);
@@ -716,16 +721,28 @@ function parsed(s) { try { return JSON.parse(s); } catch (e) { return { ok: fals
 
 // A stop before the send: clear our own text, keep a record only of residue proven ours, and say
 // whether it may be tried again. Never called once SENT is true.
-function stopBeforeReturn(ctx, reason, detail, extra) {
-  var c = ctx.composer ? safe(function () { return clearOwn(ctx.se, ctx.pid, ctx.composer, ctx.request); }, { ok: false, how: 'error' }) : { ok: true, how: 'not_started' };
+// `how` says what may be cleared:
+//   'exact'  only a value that is exactly one we set (ctx.put): the usual case.
+//   'prefix' a prefix of the request: only after typing key by key stopped part way.
+//   'none'   the box was seen to hold something we did not put there: it is left alone, no record.
+// Before our first write (ctx.wrote false) nothing is ever cleared.
+function stopBeforeReturn(ctx, reason, detail, extra, how) {
+  var mode = how || 'exact';
+  var c;
+  if (!ctx.composer || !ctx.wrote) c = { ok: true, how: 'nothing_written' };
+  else if (mode === 'none') c = { ok: false, how: 'changed_left_alone' };
+  else c = safe(function () { return clearOwn(ctx.se, ctx.pid, ctx.composer, ctx.request, mode === 'exact' ? ctx.put : null); }, { ok: false, how: 'error' });
   var left = !c.ok;
-  if (left && c.residue && ctx.ownPath) writePrivate(ctx.ownPath, c.residue);
+  if (left && mode !== 'none' && c.residue && ctx.ownPath) writePrivate(ctx.ownPath, c.residue);
   var o = { ok: false, reason: reason, detail: detail, text_left: left, cleared_own: { ok: c.ok, how: c.how, units: c.units } };
   if (extra) for (var k in extra) o[k] = extra[k];
-  return { done: false, retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
+  return { done: mode === 'none', retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
 }
 
 function outOfTime(ctx, base) { return stopBeforeReturn(ctx, 'out_of_time', 'the time for this message ran out before sending; nothing was sent', base); }
+
+// Is the blank-only content still blank-only right now? (whitespace and invisible characters)
+function isBlankOnly(cur) { return typeof cur === 'string' && cur.length > 0 && /^[\s\u00A0\u200B-\u200F\u2028-\u202F\u2060\uFEFF\u3000]*$/.test(cur); }
 
 function tryOnce(request, ownPath) {
   var ctx = { request: request, ownPath: ownPath, se: null, pid: null, composer: null };
@@ -741,12 +758,13 @@ function tryOnce(request, ownPath) {
   // recorded is cleared; blank-only content is cleared; anything else is a person's draft and is
   // left alone (and a record that no longer matches is dropped).
   if (box.state === 'text' || box.state === 'blank') {
+    // Judged on the value read NOW, not on prepare's earlier reading.
     var cur = valueOf(composer);
-    if (box.state === 'text' && !isRecordedRest(cur, recorded)) {
+    if (!(isRecordedRest(cur, recorded) || isBlankOnly(cur))) {
       removeFile(ownPath);
       return { done: true, out: parsed(refuse('draft', 'the input box already holds text that this adapter did not put there; left alone', false, { box: box })) };
     }
-    var c0 = clearOwn(se, pid, composer, cur);
+    var c0 = clearOwn(se, pid, composer, cur, [cur]);
     if (!c0.ok) return { done: true, out: parsed(refuse('draft', 'the input box holds an earlier text of this adapter that could not be cleared (' + c0.how + ')', true, { box: box })) };
     clearedRest = { how: c0.how, units: c0.units };
   }
@@ -757,16 +775,21 @@ function tryOnce(request, ownPath) {
   if (secondsLeft() < SEND_RESERVE_S + 2) return outOfTime(ctx, base);
 
   var before = buttons(composer);
+  if (secondsLeft() < SEND_RESERVE_S + 2) return outOfTime(ctx, base);
   // Read again right before putting text in: the box must still be empty.
   if (boxState(composer).state !== 'empty') return { done: false, retry: true, out: parsed(refuse('box_unclear', 'the input box was no longer empty just before the task went in; nothing was put in', false)) };
+  ctx.wrote = true;
+  ctx.put = [request];
   var sv = setValue(composer, request);
   var method = null, send = null;
   if (sv.ok) {
     send = sendButtonBetween(before, buttons(composer));
     method = send ? 'value+button' : 'value+keys';
   } else {
-    var cv = clearOwn(se, pid, composer, request);
-    if (!cv.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value left other text in the box', base);
+    var nowV = valueOf(composer);
+    if (nowV !== '' && nowV !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value left other text in the box; left alone', base, 'none');
+    var cv = clearOwn(se, pid, composer, request, [request]);
+    if (!cv.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'a set value could not be taken back', base);
     method = 'typed';
   }
   base.method = method;
@@ -777,7 +800,7 @@ function tryOnce(request, ownPath) {
   if (method === 'value+button') {
     var idle = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
     if (!idle.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before sending (last state: ' + idle.last + ')', base);
-    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task; not sent', base);
+    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task; not sent, left alone', base, 'none');
     if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
     SENT = true;
     var perr = press(send.ref);
@@ -793,7 +816,8 @@ function tryOnce(request, ownPath) {
     var cut = request.length - 1;
     if (cut > 0 && request.charCodeAt(cut) >= 0xDC00 && request.charCodeAt(cut) <= 0xDFFF) cut--;
     tail = request.substring(cut);
-    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed after the task went in', base);
+    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed after the task went in; left alone', base, 'none');
+    ctx.put = [request, request.substring(0, cut)];
     var sv2 = setValue(composer, request.substring(0, cut));
     if (!sv2.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box did not take the shortened value', base);
   }
@@ -804,15 +828,15 @@ function tryOnce(request, ownPath) {
   if (!focus.ok) return stopBeforeReturn(ctx, 'focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), base);
   frontBefore = frontApp(se); seen = [frontBefore];
   var expectNow = method === 'typed' ? '' : request.substring(0, request.length - tail.length);
-  if (valueOf(composer) !== expectNow) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed before typing', base);
+  if (valueOf(composer) !== expectNow) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed before typing; left alone', base, 'none');
   var bad = typeText(se, pid, composer, method === 'typed' ? request : tail, frontBefore, seen);
   base.front_seen = seen;
-  if (bad) return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base);
+  if (bad) return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base, method === 'typed' ? 'prefix' : 'exact');
   delay(0.2);
-  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed', base);
+  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed, left alone', base, 'none');
   var idle2 = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
   if (!idle2.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before Return (last state: ' + idle2.last + '); Return not pressed', base);
-  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed', base);
+  if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed, left alone', base, 'none');
   var last = stillSafe(se, composer, frontBefore, seen);
   if (last) return stopBeforeReturn(ctx, last, 'Return not pressed', base);
   if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
@@ -869,9 +893,42 @@ function selftest() {
   eq('record exact', isRecordedRest('Answ', 'Answ'), true);
   eq('record prefix is not enough', isRecordedRest('An', 'Answ'), false);
   eq('no record', isRecordedRest('An', null), false);
+  eq('blank only', isBlankOnly(' \u3000 '), true);
+  eq('blank turned draft', isBlankOnly(' hi'), false);
+  eq('empty is not blank content', isBlankOnly(''), false);
   eq('retryable focus_lost', RETRYABLE.indexOf('focus_lost') >= 0, true);
   eq('draft not retryable', RETRYABLE.indexOf('draft') >= 0, false);
   eq('out_of_time not retryable', RETRYABLE.indexOf('out_of_time') >= 0, false);
+  // A stand-in for the input box: its value, and how many times it was written.
+  var fakeBox = function (v) {
+    var box = { v: v, writes: 0 };
+    box.el = { attributes: { byName: function (n) { return { value: function () {
+      if (n === 'AXValue') return box.v;
+      if (n === 'AXNumberOfCharacters') return box.v.length;
+      if (n === 'AXPlaceholderValue') return '';
+      return null; } }; } } };
+    Object.defineProperty(box.el, 'value', { set: function (x) { box.writes++; box.v = x; } });
+    return box;
+  };
+  var req = 'Answer with the word ok';
+  // Budget gone before our first write, and a person has typed a matching prefix: nothing is touched.
+  var f1 = fakeBox('Answer');
+  stopBeforeReturn({ request: req, ownPath: null, composer: f1.el, wrote: false, put: [req] }, 'out_of_time', 'x', null);
+  eq('no write before first write', [f1.v, f1.writes], ['Answer', 0]);
+  // After our write, a matching PREFIX (not exactly what we set) is not ours in exact mode.
+  var f2 = fakeBox('Answer');
+  stopBeforeReturn({ request: req, ownPath: null, composer: f2.el, wrote: true, put: [req] }, 'became_busy', 'x', null);
+  eq('prefix is not exact', [f2.v, f2.writes], ['Answer', 0]);
+  // A changed box is left alone.
+  var f3 = fakeBox(req + ' and more');
+  var r3 = stopBeforeReturn({ request: req, ownPath: null, composer: f3.el, wrote: true, put: [req] }, 'value_mismatch', 'x', null, 'none');
+  eq('changed left alone', [f3.writes, r3.done, r3.retry], [0, true, false]);
+  // Exactly what we set is cleared, and the try may be repeated.
+  var f4 = fakeBox(req);
+  var r4 = stopBeforeReturn({ request: req, ownPath: null, composer: f4.el, wrote: true, put: [req] }, 'became_busy', 'x', null);
+  eq('own cleared', [f4.v, r4.retry], ['', true]);
+  // A blank box that became a draft is judged on the value now.
+  eq('stale blank now a draft', isRecordedRest(' hi', null) || isBlankOnly(' hi'), false);
   return emit({ ok: fails.length === 0, fails: fails });
 }
 
