@@ -535,6 +535,21 @@ kill_hanging() {
   has "working on something"
 }
 
+@test "skydive submit.js: the decisions that need no Skydive (send button, press outcome, own text, record match, retry list)" {
+  [ "$(uname -s)" = Darwin ] || skip "osascript is macOS only"
+  run /usr/bin/osascript -l JavaScript "$BATS_TEST_DIRNAME/../ext-tools/skydive/submit.js" selftest
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"ok":true,"fails":[]}' ]
+}
+
+@test "skydive handle: clear drops the own-rest record" {
+  printf 'x' > "$T/cfg/skydive-bot.skydive/own_rest" 2>/dev/null || { mkdir -p "$T/cfg/skydive-bot.skydive"; chmod 700 "$T/cfg/skydive-bot.skydive"; printf 'x' > "$T/cfg/skydive-bot.skydive/own_rest"; }
+  printf 'saved' > "$D/clear_mode"
+  ask alice "clear" m-clear-rec
+  has "cleared the input box"
+  [ ! -e "$T/cfg/skydive-bot.skydive/own_rest" ]
+}
+
 @test "skydive handle: clear while a task is being handled does not touch the box" {
   mkdir -p "$T/cfg/skydive-bot.skydive/lock"
   ask alice "clear" m-clear-busy

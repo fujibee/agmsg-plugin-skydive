@@ -173,7 +173,8 @@ refusal_text() {   # <reason> <detail>
     automation_denied) printf '%s' "macOS Automation (control of System Events) is not allowed for the app that runs this adapter (see SETUP.md)." ;;
     busy) printf '%s' "Skydive is working on something. Send the task again when it is done." ;;
     draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone. Send 'clear' to clear it (its text is saved to a file first)." ;;
-    person_busy) printf '%s' "Somebody kept using the keyboard or mouse on the Mac, so the task was not put in; nothing is left in the input box." ;;
+    person_busy) printf '%s' "Somebody kept using the keyboard or mouse on the Mac, so the task was not put in." ;;
+    out_of_time) printf '%s' "The time for this message ran out before the task could be sent; nothing was sent." ;;
     no_composer)
       printf '%s' "Skydive's input box was not found, so nothing was typed."
       case "$2" in *"seen: "*) printf ' %s' "What was seen: $(_sd_one_line "${2#*seen: }")." ;; esac
@@ -218,6 +219,8 @@ $NOTE" ;;
     c_ok="${c%%"$US"*}"; c="${c#*"$US"}"
     c_n="${c%%"$US"*}"; c="${c#*"$US"}"
     c_reason="${c%%"$US"*}"; c_detail="${c#*"$US"}"
+    # Whatever the box held is gone or saved: an own-rest record no longer describes it.
+    [ "$c_ok" = true ] && rm -f "$state_dir/own_rest"
     if [ "$c_ok" = true ] && [ "$c_n" = 0 ]; then say "skydive: the input box was already empty; nothing was cleared."; fi
     if [ "$c_ok" = true ]; then say "skydive: cleared the input box ($c_n characters). The text was saved first to $save (readable only by this user)."; fi
     [ -f "$save" ] && say "skydive: the input box may not be fully cleared ($(refusal_text "$c_reason" "$c_detail")). Its text was saved first to $save."
@@ -294,8 +297,10 @@ printf '%s' "$r_request" > "$req_file" ||
   { close_row refused "the request could not be written for the UI step"; say "skydive: not submitted. The request could not be prepared, so nothing was sent to Skydive."; }
 # The UI step tries again by itself (clearing its own text, waiting for a quiet moment) within its
 # budget; the hard limit stays a few seconds above that budget.
-lim=$(( $(remaining) - 10 )); [ "$lim" -le 85 ] || lim=85; [ "$lim" -ge 10 ] || lim=10
-_sd_run_limited "$lim" "$out" "$req_file" "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" submit "$state_dir/own_rest" "$((lim - 5))"
+# Kept back for the reply: 10 s, or a third of what is left when that is less.
+reserve=$(( $(remaining) / 3 )); [ "$reserve" -le 10 ] || reserve=10
+lim=$(( $(remaining) - reserve )); [ "$lim" -le 85 ] || lim=85
+_sd_run_limited "$lim" "$out" "$req_file" "$(_sd_osascript)" -l JavaScript "$SCRIPT_DIR/submit.js" submit "$state_dir/own_rest" "$(( lim > 7 ? lim - 5 : 1 ))"
 j="$(jq -j '((.ok | tostring) // "") + "\u001f" + (.state // "") + "\u001f" + (.reason // "") + "\u001f" + (.detail // "") + "\u001f" + ((.text_left // false) | tostring) + "\u001f" + ((.tries // []) | length | tostring)' "$out" 2>/dev/null)" || j=""
 s_ok="${j%%"$US"*}"; j="${j#*"$US"}"
 s_state="${j%%"$US"*}"; j="${j#*"$US"}"

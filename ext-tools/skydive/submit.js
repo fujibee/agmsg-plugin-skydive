@@ -377,6 +377,9 @@ function deleteWithoutModifier(se, pid, composer, frontBefore, seen, mode, expec
   while (n > 0 && iterations < maxIterations) {
     var bad = stillSafe(se, composer, frontBefore, seen);
     if (bad) return { ok: false, reason: bad, remaining: n, iterations: iterations };
+    // Before EVERY key (the first one too): the box must still hold exactly what we mean to delete.
+    if (mode === 'exact' && valueOf(composer) !== expected.substring(0, n)) return { ok: false, reason: 'changed', remaining: n, iterations: iterations };
+    if (mode === 'blank') { var pre = boxState(composer); if (pre.state !== 'blank' && pre.state !== 'empty') return { ok: false, reason: 'changed', remaining: n, iterations: iterations }; }
     postKey(pid, 51, 0);   // Delete, no modifier
     delay(0.03);
     var next = settledCount(composer, n);
@@ -483,16 +486,21 @@ function clearOwn(se, pid, composer, request) {
   if (cur === '') return { ok: true, how: 'already_empty', units: 0 };
   if (!isOwn(cur, request)) return { ok: false, how: 'not_own', units: cur === null ? null : cur.length };
   var units = cur.length;
+  // Read again right before overwriting: the value must still be exactly what was judged ours.
+  if (valueOf(composer) !== cur) return { ok: false, how: 'changed', units: units };
   var sv = setValue(composer, '');
   if (sv.ok && boxState(composer).state === 'empty') return { ok: true, how: 'value', units: units };
   cur = valueOf(composer);
   if (cur === '') return { ok: true, how: 'value', units: units };
   if (!isOwn(cur, request)) return { ok: false, how: 'changed', units: units };
   var fz = takeFocus(composer);
-  if (!fz.ok) return { ok: false, how: 'no_focus', units: units };
+  if (!fz.ok) return { ok: false, how: 'no_focus', units: units, residue: cur };
   var f0 = frontApp(se), seen0 = [f0];
   var del = deleteWithoutModifier(se, pid, composer, f0, seen0, 'exact', cur);
-  return { ok: del.ok && boxState(composer).state === 'empty', how: 'keys', units: units, delete: del };
+  var after = valueOf(composer);
+  var ok = del.ok && boxState(composer).state === 'empty';
+  // residue: what is left, when it is still provably ours (a prefix of the request); else none.
+  return { ok: ok, how: 'keys', units: units, delete: del, residue: (!ok && isOwn(after, request)) ? after : null };
 }
 
 // ---- the own-rest record ---------------------------------------------------------
@@ -517,9 +525,12 @@ function removeFile(path) {
 
 // ---- submitting without the keyboard ---------------------------------------------
 // Every button in Skydive's windows, in walk order, with its enabled state and a short label.
-function buttons(proc) {
+// Only the composer's own window is looked at (its AXWindow); with no readable window, no buttons,
+// so nothing is pressed and the keyboard way is used.
+function buttons(composer) {
   var out = [];
-  var wins = safe(function () { return proc.windows(); }, []);
+  var win = attr(composer, 'AXWindow');
+  var wins = win ? [win] : [];
   for (var i = 0; i < wins.length; i++) {
     walk(wins[i], 0, function (el) {
       if (safe(function () { return el.role(); }, '') !== 'AXButton') return;
@@ -535,17 +546,33 @@ function labels(list) { return list.slice(0, 20).map(function (b) { return b.lab
 // The send button is told by what it DOES, not by its words: it is the one button that was off
 // while the box was empty and came on once our text was in. That also proves Skydive itself took
 // the text (its own state changed), not only the box's display. Exactly one such button, or none.
+// Any other change (a label, the count, an enabled state that moved the other way or is unreadable)
+// makes it ambiguous, and then nothing is pressed.
 function sendButtonBetween(before, after) {
   if (before.length !== after.length) return null;
   var hit = null;
   for (var i = 0; i < after.length; i++) {
     if (before[i].label !== after[i].label) return null;
-    if (before[i].enabled === false && after[i].enabled === true) {
-      if (hit) return null;
-      hit = after[i];
-    }
+    if (typeof before[i].enabled !== 'boolean' || typeof after[i].enabled !== 'boolean') return null;
+    if (before[i].enabled === after[i].enabled) continue;
+    if (before[i].enabled === false && after[i].enabled === true && !hit) { hit = after[i]; continue; }
+    return null;
   }
   return hit;
+}
+
+// After the send button press was attempted: never a retry. Taken = submitted; anything else
+// (an error from the press, or no sign it took) may have sent the task, so it is uncertain or
+// return_not_taken, and the adapter never resubmits.
+function afterPress(err, taken) {
+  if (taken) return { ok: true, state: 'submitted' };
+  if (err) return { ok: null, state: 'uncertain', detail: 'the send button press reported an error: ' + err };
+  return { ok: false, reason: 'return_not_taken', detail: 'the send button was pressed but the input box still holds the text', text_left: true };
+}
+
+// The own-rest record matches only the exact text it was written for.
+function isRecordedRest(cur, recorded) {
+  return typeof cur === 'string' && cur.length > 0 && typeof recorded === 'string' && cur === recorded;
 }
 
 function press(el) {
@@ -650,9 +677,9 @@ function typeText(se, pid, composer, text, frontBefore, seen) {
 // refusal names it ('working', 'active' or 'unknown').
 var IDLE_WAIT_S = 10;
 var IDLE_STEP_S = 0.5;
-function waitIdleTwice(proc) {
+function waitIdleTwice(proc, maxS) {
   var inRow = 0, last = 'unread';
-  var reads = Math.round(IDLE_WAIT_S / IDLE_STEP_S);
+  var reads = Math.max(2, Math.round(Math.min(IDLE_WAIT_S, maxS || IDLE_WAIT_S) / IDLE_STEP_S));
   for (var i = 0; i < reads; i++) {
     last = sessionState(proc);
     inRow = last === 'idle' ? inRow + 1 : 0;
@@ -665,35 +692,42 @@ function waitIdleTwice(proc) {
 // ---- submit: put the task in, send it, and try again by itself --------------------
 // One try (tryOnce) has three ways to get the task in, in this order:
 //   1. value+button: set the box's value through Accessibility and press the send button. No
-//      keyboard focus at all. The send button is the one that came on when the text went in
-//      (sendButtonBetween), which also shows Skydive itself took the text.
+//      keyboard focus at all. The send button is the one button in the composer's own window that
+//      came on when the text went in, with no other button changing (sendButtonBetween); that also
+//      shows Skydive itself took the text.
 //   2. value+keys: the value is set without the last character; then, once nobody has used
 //      keyboard or mouse for QUIET_S seconds, the box takes the focus for two keys only: that last
 //      character (so Skydive registers an edit) and Return.
 //   3. typed: the old way, key by key, also only after a quiet moment. Used only when the box
 //      does not take a set value.
 // A try that stops before Return clears its own text (clearOwn) and is tried again after a
-// growing pause and a quiet moment, while the time budget lasts. Nothing that is not our own
-// text is ever cleared here. Once Return or the button press has started, there is no retry:
-// the outcome is reported (submitted, return_not_taken, uncertain) and the adapter never
-// resubmits.
-var SENT = false;   // set the moment a send button press or Return is posted; never retried after
+// growing pause, while the deadline allows. Nothing that is not our own text is ever cleared
+// here. Once the button press or Return has been attempted (SENT), there is no retry and no
+// clearing: the outcome is reported (submitted, return_not_taken, uncertain) and the adapter
+// never resubmits.
+var SENT = false;
+var DEADLINE = 0;          // ms since epoch; nothing is put in or sent after it
+var SEND_RESERVE_S = 6;    // time kept for the send and its check (returnTaken looks up to 3 s)
+function secondsLeft() { return (DEADLINE - Date.now()) / 1000; }
 var RETRYABLE = ['busy', 'state_unknown', 'no_composer', 'box_unclear', 'focus_not_taken', 'front_changed',
                  'focus_lost', 'value_mismatch', 'became_busy', 'person_busy'];
 
 function parsed(s) { try { return JSON.parse(s); } catch (e) { return { ok: false, reason: 'ui_error', detail: String(s) }; } }
 
-// A stop before Return: clear our own text, then say whether it may be tried again.
+// A stop before the send: clear our own text, keep a record only of residue proven ours, and say
+// whether it may be tried again. Never called once SENT is true.
 function stopBeforeReturn(ctx, reason, detail, extra) {
   var c = ctx.composer ? safe(function () { return clearOwn(ctx.se, ctx.pid, ctx.composer, ctx.request); }, { ok: false, how: 'error' }) : { ok: true, how: 'not_started' };
   var left = !c.ok;
-  if (left && ctx.ownPath) writePrivate(ctx.ownPath, ctx.request);
-  var o = { ok: false, reason: reason, detail: detail, text_left: left, cleared_own: c };
+  if (left && c.residue && ctx.ownPath) writePrivate(ctx.ownPath, c.residue);
+  var o = { ok: false, reason: reason, detail: detail, text_left: left, cleared_own: { ok: c.ok, how: c.how, units: c.units } };
   if (extra) for (var k in extra) o[k] = extra[k];
   return { done: false, retry: !left && RETRYABLE.indexOf(reason) >= 0, out: o };
 }
 
-function tryOnce(request, ownPath, quietMaxS) {
+function outOfTime(ctx, base) { return stopBeforeReturn(ctx, 'out_of_time', 'the time for this message ran out before sending; nothing was sent', base); }
+
+function tryOnce(request, ownPath) {
   var ctx = { request: request, ownPath: ownPath, se: null, pid: null, composer: null };
   var p = prepare(false);
   if (p.refusal) {
@@ -702,26 +736,33 @@ function tryOnce(request, ownPath, quietMaxS) {
   }
   var se = p.se, proc = p.proc, pid = p.pid, composer = p.composer;
   var box = p.box, clearedRest = null;
-  // Something is in the box before we start: our own text from an earlier message is cleared;
-  // anything else is a person's draft and is left alone.
+  var recorded = readFile(ownPath);
+  // Something is in the box before we start: exactly the residue an earlier message of ours
+  // recorded is cleared; blank-only content is cleared; anything else is a person's draft and is
+  // left alone (and a record that no longer matches is dropped).
   if (box.state === 'text' || box.state === 'blank') {
-    var cur = valueOf(composer), own = readFile(ownPath);
-    if (box.state === 'text' && !(own && isOwn(cur, own)))
+    var cur = valueOf(composer);
+    if (box.state === 'text' && !isRecordedRest(cur, recorded)) {
+      removeFile(ownPath);
       return { done: true, out: parsed(refuse('draft', 'the input box already holds text that this adapter did not put there; left alone', false, { box: box })) };
-    var c0 = clearOwn(se, pid, composer, box.state === 'blank' ? cur : own);
-    if (!c0.ok) return { done: false, retry: false, out: parsed(refuse('draft', 'the input box holds an earlier text of this adapter that could not be cleared (' + c0.how + ')', true, { box: box })) };
-    clearedRest = c0;
+    }
+    var c0 = clearOwn(se, pid, composer, cur);
+    if (!c0.ok) return { done: true, out: parsed(refuse('draft', 'the input box holds an earlier text of this adapter that could not be cleared (' + c0.how + ')', true, { box: box })) };
+    clearedRest = { how: c0.how, units: c0.units };
   }
   removeFile(ownPath);
   ctx.se = se; ctx.pid = pid; ctx.composer = composer;
   var frontBefore = frontApp(se), seen = [frontBefore];
   var base = { front_before: frontBefore, cleared_rest: clearedRest };
+  if (secondsLeft() < SEND_RESERVE_S + 2) return outOfTime(ctx, base);
 
-  var before = buttons(proc);
+  var before = buttons(composer);
+  // Read again right before putting text in: the box must still be empty.
+  if (boxState(composer).state !== 'empty') return { done: false, retry: true, out: parsed(refuse('box_unclear', 'the input box was no longer empty just before the task went in; nothing was put in', false)) };
   var sv = setValue(composer, request);
   var method = null, send = null;
   if (sv.ok) {
-    send = sendButtonBetween(before, buttons(proc));
+    send = sendButtonBetween(before, buttons(composer));
     method = send ? 'value+button' : 'value+keys';
   } else {
     var cv = clearOwn(se, pid, composer, request);
@@ -731,17 +772,18 @@ function tryOnce(request, ownPath, quietMaxS) {
   base.method = method;
   base.set_value = sv;
   base.composer_actions = safe(function () { return composer.actions().map(function (a) { return a.name(); }); }, null);
-  if (!send) base.buttons = labels(buttons(proc));
+  if (!send) base.buttons = labels(buttons(composer));
 
   if (method === 'value+button') {
-    var idle = waitIdleTwice(proc);
+    var idle = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
     if (!idle.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before sending (last state: ' + idle.last + ')', base);
     if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task; not sent', base);
+    if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
     SENT = true;
     var perr = press(send.ref);
-    if (perr) return stopBeforeReturn(ctx, 'value_mismatch', 'the send button could not be pressed (' + perr + ')', base);
-    if (!returnTaken(proc, composer)) return { done: true, out: parsed(refuse('return_not_taken', 'the send button was pressed but the input box still holds the text', true, base)) };
-    base.ok = true; base.state = 'submitted'; base.send_button = send.label;
+    var res = afterPress(perr, perr ? false : returnTaken(proc, composer));
+    for (var k1 in res) base[k1] = res[k1];
+    base.send_button = send.label;
     return { done: true, out: base };
   }
 
@@ -751,55 +793,86 @@ function tryOnce(request, ownPath, quietMaxS) {
     var cut = request.length - 1;
     if (cut > 0 && request.charCodeAt(cut) >= 0xDC00 && request.charCodeAt(cut) <= 0xDFFF) cut--;
     tail = request.substring(cut);
+    if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed after the task went in', base);
     var sv2 = setValue(composer, request.substring(0, cut));
     if (!sv2.ok) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box did not take the shortened value', base);
   }
-  var q = waitQuiet(quietMaxS);
+  var q = waitQuiet(Math.max(0, Math.min(15, secondsLeft() - SEND_RESERVE_S - 3)));
   base.quiet = q;
   if (!q.ok) return stopBeforeReturn(ctx, 'person_busy', 'somebody kept using the keyboard or mouse', base);
   var focus = takeFocus(composer);
   if (!focus.ok) return stopBeforeReturn(ctx, 'focus_not_taken', 'AXFocused did not read true within 0.5 s' + (focus.error ? ' (' + focus.error + ')' : ''), base);
   frontBefore = frontApp(se); seen = [frontBefore];
+  var expectNow = method === 'typed' ? '' : request.substring(0, request.length - tail.length);
+  if (valueOf(composer) !== expectNow) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box changed before typing', base);
   var bad = typeText(se, pid, composer, method === 'typed' ? request : tail, frontBefore, seen);
   base.front_seen = seen;
   if (bad) return stopBeforeReturn(ctx, bad, 'stopped before sending the next key; no further key was sent', base);
   delay(0.2);
   if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box does not hold exactly the task; Return not pressed', base);
-  var idle2 = waitIdleTwice(proc);
-  if (!idle2.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row within ' + IDLE_WAIT_S + ' s before Return (last state: ' + idle2.last + '); Return not pressed', base);
+  var idle2 = waitIdleTwice(proc, Math.max(1, secondsLeft() - SEND_RESERVE_S));
+  if (!idle2.ok) return stopBeforeReturn(ctx, 'became_busy', 'Skydive did not read idle twice in a row before Return (last state: ' + idle2.last + '); Return not pressed', base);
   if (valueOf(composer) !== request) return stopBeforeReturn(ctx, 'value_mismatch', 'the input box no longer holds exactly the task after the idle wait; Return not pressed', base);
   var last = stillSafe(se, composer, frontBefore, seen);
   if (last) return stopBeforeReturn(ctx, last, 'Return not pressed', base);
+  if (secondsLeft() < SEND_RESERVE_S) return outOfTime(ctx, base);
   SENT = true;
   postKey(pid, 36, 0);
-  if (!returnTaken(proc, composer)) return { done: true, out: parsed(refuse('return_not_taken', 'Return was posted but the input box still holds the text', true, base)) };
+  if (!returnTaken(proc, composer)) { var rn = parsed(refuse('return_not_taken', 'Return was posted but the input box still holds the text', true, base)); return { done: true, out: rn }; }
   base.ok = true; base.state = 'submitted'; base.front_after = frontApp(se);
   return { done: true, out: base };
 }
 
-// submit [<own-rest file> [<budget seconds>]]: tries until one try is done or the budget is spent.
+// submit [<own-rest file> [<budget seconds>]]: tries until one try is done or the deadline comes.
 function submit(ownPath, budgetS) {
   var request = readStdin();
   if (!request) return refuse('no_request', 'no request text on stdin');
   if (/[\r\n]/.test(request)) return refuse('multiline', 'a line break in the request would be typed as Return; nothing was typed');
-  var budget = (budgetS > 0) ? budgetS : 40;
-  var t0 = Date.now(), tries = [], pause = 2;
-  var left = function () { return budget - (Date.now() - t0) / 1000; };
+  var t0 = Date.now();
+  DEADLINE = t0 + 1000 * ((budgetS > 0) ? budgetS : 40);
+  var tries = [], pause = 2;
   for (var attempt = 1; ; attempt++) {
     var r;
     try {
-      r = tryOnce(request, ownPath || null, Math.max(1, Math.min(15, left() - 12)));
+      r = tryOnce(request, ownPath || null);
     } catch (e) {
-      // Once the press or Return has been posted, an error can no longer mean "not sent".
+      // Once the press or Return has been attempted, an error can no longer mean "not sent".
       var k = classifyError(e);
       r = SENT ? { done: true, out: { ok: null, state: 'uncertain', detail: k.reason + ': ' + k.detail } }
                : { done: true, out: { ok: false, reason: k.reason, detail: k.detail, text_left: true } };
     }
     tries.push({ reason: r.out.reason || r.out.state, method: r.out.method || null });
-    if (r.done || !r.retry || left() < pause + 15) { r.out.tries = tries; r.out.ms = Date.now() - t0; return emit(r.out); }
+    if (SENT || r.done || !r.retry || secondsLeft() < pause + SEND_RESERVE_S + 4) { r.out.tries = tries; r.out.ms = Date.now() - t0; return emit(r.out); }
     delay(pause);
     pause = Math.min(pause * 2, 16);
   }
+}
+
+// selftest: the decisions that need no Skydive, run for the tests (no UI, no Accessibility).
+function selftest() {
+  var fails = [];
+  var eq = function (name, got, want) { if (JSON.stringify(got) !== JSON.stringify(want)) fails.push(name + ': got ' + JSON.stringify(got)); };
+  var b = function (label, en) { return { label: label, enabled: en }; };
+  eq('one off->on', (sendButtonBetween([b('x', false), b('y', true)], [b('x', true), b('y', true)]) || {}).label, 'x');
+  eq('two off->on', sendButtonBetween([b('x', false), b('y', false)], [b('x', true), b('y', true)]), null);
+  eq('other on->off', sendButtonBetween([b('x', false), b('y', true)], [b('x', true), b('y', false)]), null);
+  eq('label changed', sendButtonBetween([b('x', false)], [b('z', true)]), null);
+  eq('count changed', sendButtonBetween([b('x', false)], [b('x', true), b('y', true)]), null);
+  eq('unreadable', sendButtonBetween([b('x', null)], [b('x', true)]), null);
+  eq('none', sendButtonBetween([b('x', true)], [b('x', true)]), null);
+  eq('press taken', afterPress(null, true).state, 'submitted');
+  eq('press error is uncertain, never a retry', afterPress('boom', false).state, 'uncertain');
+  eq('press not taken', afterPress(null, false).reason, 'return_not_taken');
+  eq('own prefix', isOwn('Answer', 'Answer ok'), true);
+  eq('not own', isOwn('Other', 'Answer ok'), false);
+  eq('empty not own', isOwn('', 'Answer ok'), false);
+  eq('record exact', isRecordedRest('Answ', 'Answ'), true);
+  eq('record prefix is not enough', isRecordedRest('An', 'Answ'), false);
+  eq('no record', isRecordedRest('An', null), false);
+  eq('retryable focus_lost', RETRYABLE.indexOf('focus_lost') >= 0, true);
+  eq('draft not retryable', RETRYABLE.indexOf('draft') >= 0, false);
+  eq('out_of_time not retryable', RETRYABLE.indexOf('out_of_time') >= 0, false);
+  return emit({ ok: fails.length === 0, fails: fails });
 }
 
 // ---- type-test and value tests (probe helpers) -----------------------------
@@ -869,6 +942,8 @@ function clearBox(savePath) {
   if (cur === null) return refuse('box_unclear', 'the input box could not be read');
   if (p.box.state === 'empty' || cur === '') return emit({ ok: true, cleared_units: 0, saved: null });
   if (!writePrivate(savePath, cur)) return refuse('not_saved', 'the text could not be saved first, so the box was left alone');
+  // Read again right before clearing: only exactly what was saved is cleared.
+  if (valueOf(p.composer) !== cur) return refuse('changed', 'the box changed while its text was being saved; left as it is', false, { saved: savePath });
   var sv = setValue(p.composer, '');
   var how = 'value';
   if (!(sv.ok && boxState(p.composer).state === 'empty')) {
@@ -947,6 +1022,7 @@ function run(argv) {
   if (mode === 'list') return listElements();
   if (mode === 'submit') return submit(argv[1] || null, Number(argv[2] || 0));
   if (mode === 'clear-box') return clearBox(argv[1] || null);
+  if (mode === 'selftest') return selftest();
   if (mode === 'type-test') return typeTest(argv[1] || '--newline');
   if (mode === 'clear-exact') return clearExact();
   if (mode === 'value-set') return valueSet();
