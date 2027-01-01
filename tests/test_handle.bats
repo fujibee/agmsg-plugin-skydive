@@ -536,6 +536,14 @@ kill_hanging() {
   has "working on something"
 }
 
+@test "skydive handle: a locked screen is named plainly" {
+  printf 'refused' > "$D/submit_mode"
+  printf 'screen_locked' > "$D/refuse_reason"
+  ask alice "Answer with the word ok" m-locked
+  has "not submitted"
+  has "screen is locked"
+}
+
 @test "skydive handle: a sender without Accessibility is told so, and nothing is touched" {
   printf 'ax' > "$D/clear_mode"
   ask alice "clear" m-clear-ax
