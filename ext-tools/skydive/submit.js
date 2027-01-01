@@ -155,6 +155,40 @@ function findComposer(proc) {
   return hit;
 }
 
+// When the composer is not found: what the adapter could see instead, as one line of
+// names and counts only (never text content, never window titles, which can hold a
+// task). It reads; it clicks nothing. This is what the reply shows, so the next time
+// the input box is missing the state of the app is on record without anyone having
+// to look at the screen: how many windows the accessibility tree lists (a window on
+// another desktop Space or minimized may not be listed), whether they are minimized,
+// the text areas by their labels down to 14 levels (the composer search stops at 9),
+// and the Session menu as it reads.
+function seenWithoutComposer(proc, showState) {
+  var wins = safe(function () { return proc.windows(); }, []);
+  var parts = ['windows ' + wins.length];
+  var mins = 0;
+  for (var i = 0; i < wins.length; i++) if (attr(wins[i], 'AXMinimized') === true) mins++;
+  if (mins) parts.push('minimized ' + mins);
+  var areas = [];
+  var deep = function (el, depth) {
+    if (safe(function () { return el.role(); }, '') === 'AXTextArea') {
+      var d = safe(function () { return el.description(); }, '');
+      areas.push((d === '' ? '(no label)' : d) + ' at level ' + depth);
+    }
+    if (depth >= 14 || areas.length >= 5) return;
+    var kids = safe(function () { return el.uiElements(); }, []);
+    for (var k = 0; k < kids.length; k++) deep(kids[k], depth + 1);
+  };
+  for (var w = 0; w < wins.length; w++) deep(wins[w], 0);
+  parts.push('text areas ' + (areas.length ? areas.join(', ') : 'none'));
+  var items = sessionItems(proc).filter(function (it) { return it.name; }).slice(0, 12).map(function (it) {
+    return it.name + (it.enabled === true ? '' : it.enabled === false ? ' (off)' : ' (?)');
+  });
+  parts.push('Session menu ' + (items.length ? items.join(', ') : 'unreadable'));
+  parts.push('Show Composer ' + showState);
+  return parts.join('; ');
+}
+
 // 'working' | 'active' | 'idle' | 'unknown'
 // Which reading was missing when the state could not be told (names only, never contents).
 var lastMissing = null;
@@ -433,7 +467,11 @@ function prepare(wantEmpty) {
     delay(0.2);
     composer = findComposer(proc);
   }
-  if (!composer) return { refusal: refuse('no_composer', 'the Instructions input was not found') };
+  if (!composer) {
+    var showItem = findItem(sessionItems(proc), 'Show Composer');
+    var showState = triedShow ? 'clicked' : !showItem ? 'absent' : showItem.enabled === true ? 'enabled' : 'disabled';
+    return { refusal: refuse('no_composer', 'the Instructions input was not found; seen: ' + seenWithoutComposer(proc, showState)) };
+  }
   // Not empty: read again a few times over about a second before deciding (a value can lag a
   // redraw). Only the counts are kept, never the text.
   var box = boxState(composer), reads = 1;

@@ -173,7 +173,10 @@ refusal_text() {   # <reason> <detail>
     automation_denied) printf '%s' "macOS Automation (control of System Events) is not allowed for the app that runs this adapter (see SETUP.md)." ;;
     busy) printf '%s' "Skydive is working on something. Send the task again when it is done." ;;
     draft) printf '%s' "A draft is sitting in Skydive's input box; it is left alone." ;;
-    no_composer) printf '%s' "Skydive's input box was not found. Open Skydive's control screen, then send the task again." ;;
+    no_composer)
+      printf '%s' "Skydive's input box was not found, so nothing was typed."
+      case "$2" in *"seen: "*) printf ' %s' "What was seen: $(_sd_one_line "${2#*seen: }")." ;; esac
+      printf ' %s' "With no windows listed, Skydive's window may be on another desktop or minimized; it can be read again once it is on the desktop in use. Then send the task again." ;;
     state_unknown) printf '%s' "Skydive's state could not be told, so nothing was typed. What was missing: ${2#*re-reading }. Show Skydive's control screen and send again; if it repeats, an app update may have changed its menus." ;;
     multiline) printf '%s' "A line break in the task would be typed as Return; the task must be one line. Nothing was typed." ;;
     box_unclear) printf '%s' "Skydive's input box could not be read reliably (its readings disagree); nothing was typed." ;;
